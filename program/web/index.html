@@ -12,12 +12,12 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon.svg" />
-    <link rel="stylesheet" href="/styles.css?v=20260804-image-paste" />
+    <link rel="stylesheet" href="/styles.css?v=20261212-video14" />
   </head>
   <body>
     <div id="backgroundLayer" class="background-layer" aria-hidden="true"></div>
     <main class="app-shell">
-      <div class="control-dock">
+      <div class="control-dock" id="controlDock">
       <header class="brand-row">
         <div>
           <h1>小红书收藏管理台</h1>
@@ -26,6 +26,8 @@
         <div class="header-actions" aria-label="页面操作">
           <input id="backgroundInput" class="sr-only" type="file" accept="image/*" />
           <button id="materialsButton" class="utility-button" type="button">图片管理</button>
+          <button id="aestheticButton" class="utility-button" type="button">审美积累</button>
+          <button id="trashButton" class="utility-button" type="button">回收站</button>
           <button id="backgroundButton" class="utility-button" type="button">上传背景</button>
           <button id="clearBackgroundButton" class="utility-button" type="button">清除背景</button>
           <button id="refreshButton" class="icon-button" type="button" title="刷新">⟳</button>
@@ -194,6 +196,17 @@
         </div>
       </section>
       </div>
+
+      <button
+        id="dockToggle"
+        class="dock-toggle"
+        type="button"
+        aria-controls="controlDock"
+        aria-expanded="true"
+        title="收起上方区域"
+      >
+        <span class="dock-toggle-arrow" aria-hidden="true">⌃</span>
+      </button>
 
       <div id="message" class="message" role="status" aria-live="polite"></div>
 
@@ -453,6 +466,7 @@
           <div class="image-picker-toolbar">
             <span id="imagePickerMeta">尚未加载图片</span>
             <button id="imagePickerRefresh" class="secondary-button" type="button">重新提取图片</button>
+            <button id="imageDownloadButton" class="secondary-button" type="button">下载原图</button>
           </div>
           <div
             id="imagePasteZone"
@@ -565,6 +579,6 @@
       </div>
     </section>
 
-    <script src="/app.js?v=20260804-image-paste"></script>
+    <script src="/app.js?v=20261212-video14"></script>
   </body>
 </html>

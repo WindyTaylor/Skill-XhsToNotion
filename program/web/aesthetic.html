@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>审美积累 · 小红书收藏管理台</title>
+    <link rel="stylesheet" href="/styles.css?v=20261212-video14" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  </head>
+  <body class="aesthetic-page">
+    <main class="aesthetic-layout">
+      <aside class="aesthetic-left" aria-label="日历">
+        <div class="aesthetic-brand">
+          <span class="aesthetic-brand-icon" aria-hidden="true">✦</span>
+          <div>
+            <strong>审美积累</strong>
+            <small>按保存日期浏览</small>
+          </div>
+        </div>
+
+        <section class="aesthetic-calendar">
+          <header class="aesthetic-calendar-head">
+            <button id="calPrev" type="button" aria-label="上个月">‹</button>
+            <strong id="calTitle">—</strong>
+            <button id="calNext" type="button" aria-label="下个月">›</button>
+          </header>
+          <div class="aesthetic-calendar-week">
+            <span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span>
+          </div>
+          <div id="calGrid" class="aesthetic-calendar-grid"></div>
+          <button id="calAll" class="aesthetic-calendar-all" type="button">显示全部</button>
+        </section>
+
+        <div class="aesthetic-stat">
+          <span id="aestheticCount">正在加载…</span>
+          <small id="aestheticFilterHint"></small>
+        </div>
+      </aside>
+
+      <section class="aesthetic-main">
+        <header class="aesthetic-header">
+          <div>
+            <h1>审美积累</h1>
+            <p class="aesthetic-sub">单击卡片看右侧属性，双击图片看大图。</p>
+          </div>
+          <div class="aesthetic-actions">
+            <button id="aestheticTrashButton" class="materials-btn" type="button">回收站</button>
+            <button id="aestheticRefreshButton" class="materials-btn" type="button">刷新</button>
+            <button id="aestheticMainButton" class="materials-btn" type="button">返回主页面</button>
+          </div>
+        </header>
+        <div id="aestheticMessage" class="aesthetic-message" role="status" aria-live="polite"></div>
+        <div id="aestheticGrid" class="aesthetic-grid"></div>
+        <div id="aestheticEmpty" class="aesthetic-empty">
+          这一天还没有图片。去图片管理页，点素材上的「积累」收进来。
+        </div>
+      </section>
+
+      <aside class="materials-right-panel" id="aestheticRightPanel" aria-label="选中图片属性">
+        <div class="materials-detail-head">
+          <div>
+            <h3>选中图片属性</h3>
+            <p class="materials-detail-subtitle">字段与 Notion 素材库一致</p>
+          </div>
+          <button id="aestheticDeselectBtn" class="materials-btn-icon" type="button" title="取消选中">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+          </button>
+        </div>
+
+        <div class="materials-detail-scroll">
+          <div id="aestheticDetailEmpty" class="materials-detail-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            <span>点击左侧卡片查看素材详情</span>
+          </div>
+
+          <div id="aestheticDetailContent" style="display:none">
+            <div class="materials-detail-preview">
+              <img id="aestheticDetailPreviewImg" src="" alt="" referrerpolicy="no-referrer"/>
+            </div>
+            <div class="materials-detail-preview-body">
+              <strong id="aestheticDetailTitle">--</strong>
+              <div id="aestheticDetailMetaTags" class="materials-detail-inline-tags"></div>
+            </div>
+
+            <div class="materials-detail-props" id="aestheticDetailProps"></div>
+
+            <div class="materials-detail-tag-groups" id="aestheticDetailTags"></div>
+
+            <div class="materials-detail-note">
+              <strong>备注</strong>
+              <textarea id="aestheticNoteInput" rows="3" placeholder="记一下为什么喜欢这张：构图 / 光影 / 色彩 / 情绪"></textarea>
+            </div>
+
+            <div class="materials-detail-actions">
+              <button id="aestheticSaveNote" class="materials-btn materials-btn-primary" type="button">保存备注</button>
+              <button id="aestheticDeleteButton" class="materials-btn materials-btn-danger" type="button">删除</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <div id="aestheticLightbox" class="materials-lightbox" aria-hidden="true">
+      <button class="materials-lightbox-close" type="button" aria-label="关闭">×</button>
+      <button class="materials-lightbox-nav is-prev" type="button" aria-label="上一张">‹</button>
+      <img class="materials-lightbox-img" src="" alt="" referrerpolicy="no-referrer" />
+      <button class="materials-lightbox-nav is-next" type="button" aria-label="下一张">›</button>
+      <div class="materials-lightbox-counter"></div>
+      <div class="materials-lightbox-zoom" hidden></div>
+      <div class="materials-lightbox-caption"></div>
+    </div>
+
+    <script src="/aesthetic.js?v=20261212-video14"></script>
+  </body>
+</html>

@@ -5,10 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="referrer" content="no-referrer-when-downgrade" />
     <meta name="theme-color" content="#534ab7" />
-    <title>图片管理 - 小红书收藏管理台</title>
+    <title>素材库 - 小红书收藏管理台</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=20260804-photo-folders" />
+    <link rel="stylesheet" href="/styles.css?v=20261212-video14" />
   </head>
   <body class="materials-page">
     <div class="materials-board">
@@ -26,8 +26,8 @@
               </svg>
             </div>
             <div>
-              <h1 class="materials-brand-title">图片管理</h1>
-              <p class="materials-brand-sub">摄影素材库筛选</p>
+              <h1 class="materials-brand-title">素材库</h1>
+              <p class="materials-brand-sub">图片 / 视频素材筛选</p>
             </div>
           </div>
 
@@ -68,28 +68,33 @@
         <main class="materials-main-panel">
           <header class="materials-toolbar">
             <div>
-              <h2 class="materials-toolbar-title">图片素材库</h2>
+              <div class="materials-title-row">
+                <h2 class="materials-toolbar-title">素材库</h2>
+                <div class="materials-tabs" role="tablist" aria-label="素材类型">
+                  <button id="materialsTabImages" class="materials-tab is-active" type="button" role="tab" data-tab="images">图片</button>
+                  <button id="materialsTabVideos" class="materials-tab" type="button" role="tab" data-tab="videos">视频</button>
+                </div>
+              </div>
               <p class="materials-toolbar-desc">按真实属性快速缩小图片范围，再进入详情复用学习点和复刻提示。</p>
             </div>
             <div class="materials-toolbar-actions">
-              <button id="openMainButton" class="materials-btn" type="button">返回主页面</button>
+              <button id="materialsBatchDeleteBtn" class="materials-btn materials-btn-danger" type="button" disabled>删除选中</button>
+          <button id="materialsAestheticButton" class="materials-btn" type="button">审美积累</button>
+          <button id="materialsTrashButton" class="materials-btn" type="button">回收站</button>
+          <button id="openMainButton" class="materials-btn" type="button">返回主页面</button>
               <button id="refreshMaterialsButton" class="materials-btn-icon" type="button" title="刷新">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 1-9 9 8.7 8.7 0 0 1-6.2-2.6"/><path d="M3 12a9 9 0 0 1 9-9 8.7 8.7 0 0 1 6.2 2.6"/><path d="M18 2v4h4"/><path d="M6 22v-4H2"/></svg>
               </button>
             </div>
           </header>
 
+          <div id="materialsImagesView">
           <div class="materials-search-row">
             <label class="materials-search-box">
               <svg class="materials-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
               <input id="materialsSearchInput" type="search" placeholder="搜索标题、来源标题、作者、标签、学习点、复刻提示" autocomplete="off"/>
               <span class="materials-search-hint">Enter</span>
             </label>
-          </div>
-
-          <!-- 快速标签筛选 -->
-          <div class="materials-quick-filters" id="materialsQuickFilters">
-            <!-- JS 注入：3 个快速筛选组（情绪氛围 / 服装类型 / 动作标签）-->
           </div>
 
           <!-- 排除标签输入 -->
@@ -123,6 +128,16 @@
           <div class="materials-load-more-wrap">
             <button id="loadMoreMaterialsButton" class="materials-btn materials-btn-primary" type="button">加载更多</button>
           </div>
+          </div>
+
+          <section id="materialsVideosView" class="materials-videos-view" hidden>
+            <div id="materialsVideoGrid" class="materials-video-grid"></div>
+            <div id="materialsVideosEmpty" class="materials-videos-empty">
+              <strong>视频素材</strong>
+              <p>分镜保存后会显示在这里。</p>
+              <p class="materials-videos-hint">去笔记的「拆图」→ 点视频 → 截帧并设置分镜序号 → 点「保存分镜」。</p>
+            </div>
+          </section>
         </main>
 
         <!-- ===== 右侧详情侧边栏 ===== -->
@@ -170,6 +185,7 @@
                 <a id="materialsDetailSourceLink" class="materials-btn" href="#" target="_blank" rel="noreferrer">打开原文</a>
                 <a id="materialsDetailNotionLink" class="materials-btn" href="#" target="_blank" rel="noreferrer">打开 Notion</a>
                 <button id="materialsDetailPreviewBtn" class="materials-btn" type="button">查看大图</button>
+                <button id="materialsDetailDeleteBtn" class="materials-btn materials-btn-danger" type="button">删除</button>
                 <button id="materialsDetailResplitBtn" class="materials-btn materials-btn-primary" type="button">重新拆图</button>
               </div>
             </div>
@@ -243,6 +259,6 @@
     </section>
 
     <!-- app.js 延迟到点击"重新拆图"时才加载，避免 init() 绑定 index.html 的 DOM 导致报错 -->
-    <script src="/materials.js?v=20260804-photo-folders-order"></script>
+    <script src="/materials.js?v=20261212-video14"></script>
   </body>
 </html>

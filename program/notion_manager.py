@@ -19,6 +19,7 @@ from cover_assets import (
     notion_external_file_url,
     notion_file_upload_version_from_config,
 )
+import trash_store
 
 # Serializes cover-cache index writes across background workers and the
 # synchronous refresh endpoint so the JSON index is never clobbered by
@@ -42,6 +43,7 @@ TITLE_PROP = "标题"
 URL_PROP = "小红书链接"
 SUMMARY_PROP = "简介"
 AUTHOR_PROP = "作者"
+AUTHOR_URL_PROP = "作者主页链接"
 STATUS_PROP = "状态"
 TAGS_PROP = "野生标签"
 COLOR_TAGS_PROP = "彩色标签"
@@ -185,6 +187,15 @@ def _material_title_base(value):
     if len(text) > MAX_MATERIAL_TITLE_BASE_LENGTH:
         return f"{text[:MAX_MATERIAL_TITLE_BASE_LENGTH].rstrip()}..."
     return text
+
+
+def _is_notion_hosted_url(value):
+    text = str(value or "")
+    return (
+        "prod-files-secure.s3" in text
+        or "notionusercontent.com" in text
+        or "secure.notion-static.com" in text
+    )
 
 
 def _is_data_image_url(value):
@@ -631,10 +642,22 @@ class NotionNoteManager:
         kwargs.setdefault("headers", self.headers)
         kwargs.setdefault("timeout", self.notion_timeout)
         kwargs.setdefault("verify", self.verify_ssl)
-        try:
-            response = self.session.request(method, url, **kwargs)
-        except requests.RequestException as exc:
-            raise NotionAPIError(f"Notion API 网络请求失败: {exc}") from exc
+        attempts = 0
+        while True:
+            try:
+                response = self.session.request(method, url, **kwargs)
+            except requests.RequestException as exc:
+                raise NotionAPIError(f"Notion API 网络请求失败: {exc}") from exc
+            if response.status_code == 429 and attempts < 2:
+                # 批量操作时容易触发限流，按 Retry-After 等一会儿再试
+                attempts += 1
+                try:
+                    wait = float(response.headers.get("Retry-After") or 1)
+                except (TypeError, ValueError):
+                    wait = 1.0
+                time.sleep(min(5.0, max(0.4, wait)))
+                continue
+            break
         if response.status_code >= 400:
             message = response.text
             try:
@@ -1520,6 +1543,7 @@ class NotionNoteManager:
             "url": page.get("url", ""),
             "title": title or "未命名素材",
             "image_url": image_url,
+            "thumb_url": self._local_material_thumb_url(props),
             "image_link": read_url(props.get(MATERIAL_IMAGE_URL_PROP, {})),
             "source_url": read_url(props.get(MATERIAL_SOURCE_URL_PROP, {})),
             "source_title": read_rich_text(props.get(MATERIAL_SOURCE_TITLE_PROP, {})),
@@ -1536,6 +1560,61 @@ class NotionNoteManager:
             "created_time": page.get("created_time", ""),
             "last_edited_time": page.get("last_edited_time", ""),
         }
+        try:
+            import video_store
+
+            local_video = video_store.find_by_url(result.get("url", ""))
+            if local_video:
+                result["local_video"] = local_video
+        except Exception:
+            pass
+        return result
+
+    def list_materials_for_note(self, note_id, limit=100):
+        """列出某篇笔记已保存的全部素材（用于拆图回填已选标签）。"""
+        note_id = str(note_id or "").strip()
+        if not note_id:
+            raise NotionManagerError("缺少笔记 ID。")
+        payload = {
+            "page_size": min(max(int(limit), 1), 100),
+            "filter": {
+                "property": MATERIAL_SOURCE_NOTE_PROP,
+                "relation": {"contains": note_id},
+            },
+        }
+        data = self.request("POST", self.get_material_query_url(), json=payload)
+        materials = []
+        for page in data.get("results") or []:
+            material = self.page_to_photo_material(page)
+            materials.append({
+                "id": material.get("id", ""),
+                "title": material.get("title", ""),
+                "image_index": material.get("image_index") or 0,
+                "tags": material.get("tags") or {},
+                "status": material.get("status", ""),
+                "rating": material.get("rating") or 0,
+                "learning_note": material.get("learning_note", ""),
+                "remake_hint": material.get("remake_hint", ""),
+                "remake_ready": material.get("remake_ready", False),
+            })
+        materials.sort(key=lambda item: item.get("image_index") or 0)
+        return {"ok": True, "materials": materials}
+
+    def _local_material_thumb_url(self, props):
+        """素材卡片缩略图：优先用本地已缓存的源图（避免每次都从 Notion S3 拉原图）。"""
+        try:
+            image_link = read_url(props.get(MATERIAL_IMAGE_URL_PROP, {}))
+            if not image_link or image_link.startswith("data:"):
+                return ""
+            for note_id in read_relation_ids(props.get(MATERIAL_SOURCE_NOTE_PROP, {})):
+                for asset in self.cover_store.get_assets_for_page(note_id) or []:
+                    if image_link in (asset.get("source_urls") or []):
+                        local = self.cover_store.local_url(asset) or ""
+                        if local:
+                            return local
+        except Exception:
+            return ""
+        return ""
 
     def create_photo_materials(self, payload):
         page_id = str(payload.get("page_id") or "").strip()
@@ -1551,17 +1630,20 @@ class NotionNoteManager:
         source_note = self.page_to_note(source_page)
         context = self.get_material_source_context()
         created = []
+        updated = []
         failures = []
 
         for raw_item in raw_items:
             try:
-                created.append(
-                    self._create_photo_material_page(
-                        context,
-                        source_note,
-                        raw_item,
-                    )
+                saved = self._create_photo_material_page(
+                    context,
+                    source_note,
+                    raw_item,
                 )
+                if saved.get("updated"):
+                    updated.append(saved)
+                else:
+                    created.append(saved)
             except Exception as exc:
                 failures.append({
                     "index": raw_item.get("index", ""),
@@ -1569,16 +1651,60 @@ class NotionNoteManager:
                     "error": str(exc),
                 })
 
+        parts = []
+        if created:
+            parts.append(f"新建 {len(created)} 张")
+        if updated:
+            parts.append(f"更新 {len(updated)} 张")
+        message = ("已保存 " + "，".join(parts) + "摄影素材") if parts else "没有保存任何素材"
+        if failures:
+            message += f"，{len(failures)} 张失败。"
+        else:
+            message += "。"
+
         return {
             "ok": not failures,
-            "created": created,
+            "created": created + updated,
+            "updated": updated,
+            "created_count": len(created),
+            "updated_count": len(updated),
             "failed": len(failures),
             "failures": failures,
-            "message": (
-                f"已保存 {len(created)} 张摄影素材"
-                + (f"，{len(failures)} 张失败。" if failures else "。")
-            ),
+            "message": message,
         }
+
+    def _find_existing_material_page(self, context, source_note, image_index, source_url):
+        """同一篇笔记的同一张图，已有素材页时返回它（用于去重更新）。"""
+        properties = context.get("properties") or {}
+        note_id = str(source_note.get("id") or "").strip()
+        filters = []
+        if note_id and (properties.get(MATERIAL_SOURCE_NOTE_PROP) or {}).get("type") == "relation":
+            filters.append({
+                "property": MATERIAL_SOURCE_NOTE_PROP,
+                "relation": {"contains": note_id},
+            })
+        if image_index and (properties.get(MATERIAL_IMAGE_INDEX_PROP) or {}).get("type") == "number":
+            filters.append({
+                "property": MATERIAL_IMAGE_INDEX_PROP,
+                "number": {"equals": image_index},
+            })
+        if not filters and source_url and (properties.get(MATERIAL_SOURCE_URL_PROP) or {}).get("type") == "url":
+            filters.append({
+                "property": MATERIAL_SOURCE_URL_PROP,
+                "url": {"equals": source_url},
+            })
+        if not filters:
+            return None
+        payload = {
+            "page_size": 1,
+            "filter": filters[0] if len(filters) == 1 else {"and": filters},
+        }
+        try:
+            data = self.request("POST", self.get_material_query_url(), json=payload)
+        except NotionManagerError:
+            return None
+        results = data.get("results") or []
+        return results[0] if results else None
 
     def _create_photo_material_page(self, context, source_note, raw_item):
         properties = context["properties"]
@@ -1598,7 +1724,9 @@ class NotionNoteManager:
             asset_id = asset_response.get("id") or ""
 
         upload_to_notion = _as_bool(raw_item.get("upload_to_notion"), default=True)
-        if is_embedded_image:
+        # Notion 托管的文件不能用 external 方式引用，必须走 file_upload
+        is_notion_hosted = _is_notion_hosted_url(source_url)
+        if is_embedded_image or is_notion_hosted:
             upload_to_notion = True
         file_upload_id = ""
         if upload_to_notion and asset_id:
@@ -1633,10 +1761,10 @@ class NotionNoteManager:
             if prop_type(name) != "multi_select":
                 return
             tags = normalize_tags(values)
-            if tags:
-                page_properties[name] = {
-                    "multi_select": [{"name": tag} for tag in tags]
-                }
+            # 空值也写回，保证「取消勾选标签」能同步到 Notion
+            page_properties[name] = {
+                "multi_select": [{"name": tag} for tag in tags]
+            }
 
         def set_select_or_multi_select(name, values):
             if prop_type(name) == "multi_select":
@@ -1699,7 +1827,7 @@ class NotionNoteManager:
                         }
                     ]
                 }
-            elif not is_embedded_image:
+            elif not is_embedded_image and not is_notion_hosted:
                 page_properties[MATERIAL_IMAGE_PROP] = {
                     "files": [
                         {
@@ -1721,6 +1849,29 @@ class NotionNoteManager:
             "" if is_embedded_image else source_url,
             file_upload_id=file_upload_id,
         )
+        existing_page = self._find_existing_material_page(
+            context, source_note, image_index, source_url
+        )
+        if existing_page:
+            update_properties = {
+                key: value
+                for key, value in page_properties.items()
+                if key != context["title_property"]
+            }
+            self.request(
+                "PATCH",
+                f"https://api.notion.com/v1/pages/{existing_page.get('id', '')}",
+                json={"properties": update_properties, "cover": cover},
+            )
+            return {
+                "id": existing_page.get("id", ""),
+                "url": existing_page.get("url", ""),
+                "title": title,
+                "source_url": "" if is_embedded_image else source_url,
+                "index": image_index,
+                "updated": True,
+            }
+
         page = self.request(
             "POST",
             "https://api.notion.com/v1/pages",
@@ -1955,7 +2106,7 @@ class NotionNoteManager:
         local_cover = self.cover_store.get_local_url_for_page(page_id)
         cover_source = notion_external_file_url(read_url(props.get(COVER_URL_PROP, {})))
 
-        return {
+        result = {
             "id": page_id,
             "title": read_title(props.get(TITLE_PROP, {})),
             "url": read_url(props.get(URL_PROP, {})),
@@ -1964,6 +2115,7 @@ class NotionNoteManager:
             "cover_notion": notion_cover,
             "summary": read_rich_text(props.get(SUMMARY_PROP, {})),
             "author": read_rich_text(props.get(AUTHOR_PROP, {})),
+            "author_url": read_url(props.get(AUTHOR_URL_PROP, {})),
             "tags": read_rich_text(props.get(TAGS_PROP, {})),
             "color_tags": read_multi_select(props.get(COLOR_TAGS_PROP, {})),
             "status": read_status(props.get(STATUS_PROP, {})),
@@ -1974,6 +2126,15 @@ class NotionNoteManager:
             "created_time": page.get("created_time", ""),
             "last_edited_time": page.get("last_edited_time", ""),
         }
+        try:
+            import video_store
+
+            local_video = video_store.find_by_url(result.get("url", ""))
+            if local_video:
+                result["local_video"] = local_video
+        except Exception:
+            pass
+        return result
 
     def matches_filters(self, note, filters):
         q_terms = split_filter_terms(filters.get("q"))
@@ -2069,12 +2230,184 @@ class NotionNoteManager:
             f"https://api.notion.com/v1/pages/{page_id}",
             json={"archived": True},
         )
+        try:
+            trash_store.add_entry(
+                "note",
+                title,
+                page_id=page_id,
+                subtitle="笔记",
+                image_url=read_cover_url(page),
+            )
+        except Exception:
+            pass
         return {
             "ok": True,
             "archived": True,
             "page_id": page_id,
             "title": title,
             "message": f"已将《{title}》移入 Notion 回收站。",
+        }
+
+    def restore_page(self, page_id):
+        """从回收站恢复（取消 Notion 归档）。"""
+        page_id = (page_id or "").strip()
+        if not page_id:
+            raise NotionManagerError("缺少要恢复的页面 ID。")
+        self.request(
+            "PATCH",
+            f"https://api.notion.com/v1/pages/{page_id}",
+            json={"archived": False},
+        )
+        return {"ok": True, "page_id": page_id, "message": "已从回收站恢复。"}
+
+    def archive_material(self, page_id, with_thumbnail=True):
+        """删除摄影素材：移入 Notion 回收站并记入本地回收站。"""
+        page_id = (page_id or "").strip()
+        if not page_id:
+            raise NotionManagerError("缺少要删除的素材 ID。")
+        page = self.get_page(page_id)
+        properties = page.get("properties", {})
+        title = ""
+        for prop in properties.values():
+            if prop.get("type") == "title":
+                title = read_title(prop)
+                break
+        title = title or "未命名素材"
+
+        image_url = read_cover_url(page)
+        if not image_url:
+            for prop in properties.values():
+                if prop.get("type") == "files":
+                    files = prop.get("files") or []
+                    if files:
+                        item = files[0]
+                        image_url = ((item.get("file") or {}).get("url")
+                                     or (item.get("external") or {}).get("url") or "")
+                        break
+
+        if not (page.get("archived") or page.get("in_trash")):
+            self.request(
+                "PATCH",
+                f"https://api.notion.com/v1/pages/{page_id}",
+                json={"archived": True},
+            )
+        try:
+            trash_store.add_entry(
+                "material",
+                title,
+                page_id=page_id,
+                subtitle="摄影素材",
+                image_url=image_url if with_thumbnail else "",
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "archived": True,
+            "page_id": page_id,
+            "title": title,
+            "message": f"已将素材《{title}》移入回收站。",
+        }
+
+    def archive_materials_bulk(self, page_ids, concurrency=4):
+        """并发把多张素材移入回收站（批量删除提速）。"""
+        ids = [str(pid).strip() for pid in (page_ids or []) if str(pid).strip()]
+        if not ids:
+            raise NotionManagerError("缺少要删除的素材 ID。")
+        from concurrent.futures import ThreadPoolExecutor
+
+        def worker(page_id):
+            try:
+                self.archive_material(page_id, with_thumbnail=False)
+                return {"page_id": page_id, "ok": True}
+            except Exception as exc:  # noqa: BLE001
+                return {"page_id": page_id, "ok": False, "error": str(exc)}
+
+        with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(ids)))) as pool:
+            results = list(pool.map(worker, ids))
+        failures = [item for item in results if not item["ok"]]
+        deleted = len(results) - len(failures)
+        return {
+            "ok": not failures,
+            "deleted": deleted,
+            "failed": len(failures),
+            "failures": failures,
+            "message": (
+                f"已把 {deleted} 张素材移入回收站"
+                + (f"，{len(failures)} 张失败。" if failures else "。")
+            ),
+        }
+
+    def update_note_title(self, page_id, title):
+        """就地修改笔记标题（卡片双击标题）。"""
+        page_id = (page_id or "").strip()
+        title = (title or "").strip()
+        if not page_id:
+            raise NotionManagerError("缺少笔记 ID。")
+        if not title:
+            raise NotionManagerError("标题不能为空。")
+        self.request(
+            "PATCH",
+            f"https://api.notion.com/v1/pages/{page_id}",
+            json={"properties": {TITLE_PROP: title_payload(title)}},
+        )
+        return {"ok": True, "page_id": page_id, "title": title, "message": "标题已更新。"}
+
+    def update_note_tags(self, page_id, action, tag):
+        """增删笔记标签：同步 `野生标签`（文本）和 `彩色标签`（多选）。"""
+        page_id = (page_id or "").strip()
+        tag = (tag or "").strip()
+        if not page_id or not tag:
+            raise NotionManagerError("缺少笔记 ID 或标签内容。")
+        if action not in {"add", "remove"}:
+            raise NotionManagerError("标签操作只支持 add 或 remove。")
+
+        page = self.get_page(page_id)
+        properties = page.get("properties", {})
+        raw = read_rich_text(properties.get(TAGS_PROP, {}))
+        tags = [item.strip() for item in re.split(r"[,，、;；]+", raw) if item.strip()]
+        colors = [
+            option.get("name")
+            for option in (properties.get(COLOR_TAGS_PROP, {}).get("multi_select") or [])
+            if option.get("name")
+        ]
+
+        if action == "add":
+            if tag not in tags:
+                tags.append(tag)
+            if tag not in colors:
+                colors.append(tag)
+        else:
+            tags = [item for item in tags if item != tag]
+            colors = [item for item in colors if item != tag]
+
+        self.request(
+            "PATCH",
+            f"https://api.notion.com/v1/pages/{page_id}",
+            json={
+                "properties": {
+                    TAGS_PROP: rich_text_payload(", ".join(tags)),
+                    COLOR_TAGS_PROP: {"multi_select": [{"name": item} for item in colors]},
+                }
+            },
+        )
+        if action == "remove":
+            try:
+                note_title = read_title(properties.get(TITLE_PROP, {}))
+                trash_store.add_entry(
+                    "tag",
+                    tag,
+                    page_id=page_id,
+                    subtitle=note_title or "笔记标签",
+                    extra={"tag": tag},
+                )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "page_id": page_id,
+            "tags": tags,
+            "message": f"已{'添加' if action == 'add' else '删除'}标签：{tag}",
         }
 
     def add_pages_to_album(self, page_ids, album_name, mode="append"):

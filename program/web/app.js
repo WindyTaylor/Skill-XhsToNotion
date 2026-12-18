@@ -25,6 +25,29 @@ const state = {
   selectedImageKeys: new Set(),
   imagePickerBusy: false,
   imagePreviewOpen: false,
+  imagePreviewKey: "",
+  dockCollapsed: false,
+  imageZoomScale: 1,
+  imagePanX: 0,
+  imagePanY: 0,
+  imageZoomDragging: null,
+  imageAnnotations: {},
+  annotationTool: null,
+  annotationVisible: false,
+  annotationDraft: null,
+  annotateStyle: { color: "#ff3b30", lineWidth: 3, textSizePx: 24, textWeightPct: 30 },
+  selectedAnnotationId: null,
+  annotationMove: null,
+  annotationResize: null,
+  annotationErasing: false,
+  eraserSize: 24,
+  eraserOpacity: 1,
+  colorPickMode: false,
+  colorPickApply: null,
+  albumRemoveModePageId: null,
+  albumRemoveSelection: new Set(),
+  tagRemoveModePageId: null,
+  tagRemoveSelection: new Set(),
   albumPickers: new Map(),
   draggedAlbumName: "",
   draggedAlbumPickerValue: "",
@@ -156,6 +179,7 @@ const el = {
   backgroundLayer: document.querySelector("#backgroundLayer"),
   backgroundInput: document.querySelector("#backgroundInput"),
   materialsButton: document.querySelector("#materialsButton"),
+  aestheticButton: document.querySelector("#aestheticButton"),
   backgroundButton: document.querySelector("#backgroundButton"),
   clearBackgroundButton: document.querySelector("#clearBackgroundButton"),
   searchButton: document.querySelector("#searchButton"),
@@ -230,6 +254,7 @@ const el = {
   imagePickerSubtitle: document.querySelector("#imagePickerSubtitle"),
   imagePickerMeta: document.querySelector("#imagePickerMeta"),
   imagePickerRefresh: document.querySelector("#imagePickerRefresh"),
+  imageDownloadButton: document.querySelector("#imageDownloadButton"),
   imagePasteZone: document.querySelector("#imagePasteZone"),
   imagePickerGrid: document.querySelector("#imagePickerGrid"),
   imageMaterialForm: document.querySelector("#imageMaterialForm"),
@@ -258,6 +283,38 @@ const el = {
   saveMaterialsButton: document.querySelector("#saveMaterialsButton"),
 };
 
+const FIELD_TOKEN_STORE_PREFIX = "xhs.fieldTokens.";
+
+function loadPersistedFieldTokens(key) {
+  try {
+    const raw = window.localStorage.getItem(FIELD_TOKEN_STORE_PREFIX + key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)).filter(Boolean) : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function persistFieldTokens(key, added, suggestions) {
+  const lower = new Set((suggestions || []).map((item) => item.toLowerCase()));
+  const stored = loadPersistedFieldTokens(key);
+  const merged = [...stored];
+  const mergedLower = new Set(merged.map((item) => item.toLowerCase()));
+  added.forEach((token) => {
+    const lookup = token.toLowerCase();
+    if (lower.has(lookup) || mergedLower.has(lookup)) return;
+    merged.push(token);
+    mergedLower.add(lookup);
+    if (Array.isArray(suggestions)) suggestions.push(token);
+  });
+  if (merged.length === stored.length) return;
+  try {
+    window.localStorage.setItem(FIELD_TOKEN_STORE_PREFIX + key, JSON.stringify(merged.slice(-300)));
+  } catch (error) {
+    // 存储失败时忽略
+  }
+}
+
 class TokenField {
   constructor(input, label, options = {}) {
     this.input = input;
@@ -273,6 +330,17 @@ class TokenField {
         : [];
     this.selectedIndex = -1;
     this.isComposing = false;
+    this.persistKey = options.persistKey || "";
+    if (this.persistKey) {
+      const stored = loadPersistedFieldTokens(this.persistKey);
+      const seen = new Set(this.suggestedTokens.map((item) => item.toLowerCase()));
+      stored.forEach((token) => {
+        if (!seen.has(token.toLowerCase())) {
+          this.suggestedTokens.push(token);
+          seen.add(token.toLowerCase());
+        }
+      });
+    }
 
     this.wrapper = document.createElement("div");
     this.wrapper.className = "token-field";
@@ -414,6 +482,19 @@ class TokenField {
     this.input.value = parts.at(-1) || "";
   }
 
+  getValues() {
+    return [...this.tokens];
+  }
+
+  setValues(values) {
+    this.tokens = (values || [])
+      .map((value) => String(value || "").trim())
+      .filter(Boolean);
+    this.input.value = "";
+    this.selectedIndex = -1;
+    this.render();
+  }
+
   commitDraft() {
     const parts = this.split(this.input.value);
     const committed = parts.filter(Boolean);
@@ -437,12 +518,17 @@ class TokenField {
 
   addTokens(values) {
     const existing = new Set(this.tokens.map((item) => item.toLowerCase()));
+    const added = [];
     for (const value of values) {
       const cleanValue = String(value || "").trim();
       const lookup = cleanValue.toLowerCase();
       if (!cleanValue || existing.has(lookup)) continue;
       this.tokens.push(cleanValue);
       existing.add(lookup);
+      added.push(cleanValue);
+    }
+    if (this.persistKey && added.length) {
+      persistFieldTokens(this.persistKey, added, this.suggestedTokens);
     }
     this.render();
   }
@@ -837,13 +923,57 @@ async function requestJson(url, options = {}) {
   return data;
 }
 
+function closeFloatingAlbumMenu(picker) {
+  if (!picker || !picker.menu) return;
+  picker.menu.classList.remove("is-floating");
+  picker.menu.removeAttribute("style");
+  if (picker.menu.parentElement === document.body && picker.wrapper) {
+    picker.wrapper.appendChild(picker.menu);
+  }
+}
+
+function positionFloatingAlbumMenu(picker) {
+  const { button, menu } = picker;
+  const rect = button.getBoundingClientRect();
+  const width = Math.min(Math.max(rect.width, 210), window.innerWidth - 16);
+  menu.style.position = "fixed";
+  menu.style.left = `${Math.min(Math.max(8, rect.left), window.innerWidth - width - 8)}px`;
+  menu.style.width = `${width}px`;
+  const below = window.innerHeight - rect.bottom - 12;
+  const above = rect.top - 12;
+  const openUp = below < 220 && above > below;
+  menu.style.maxHeight = `${Math.min(340, Math.max(150, openUp ? above : below))}px`;
+  if (openUp) {
+    menu.style.top = "auto";
+    menu.style.bottom = `${window.innerHeight - rect.top + 5}px`;
+  } else {
+    menu.style.bottom = "auto";
+    menu.style.top = `${rect.bottom + 5}px`;
+  }
+}
+
+function handleAlbumMenuScroll() {
+  closeAlbumPickers();
+}
+
+function openFloatingAlbumMenu(picker) {
+  document.body.appendChild(picker.menu);
+  picker.menu.classList.add("is-floating");
+  positionFloatingAlbumMenu(picker);
+  window.addEventListener("scroll", handleAlbumMenuScroll, { passive: true });
+  window.addEventListener("resize", handleAlbumMenuScroll);
+}
+
 function closeAlbumPickers(exceptSelect = null) {
   state.albumPickers.forEach((picker, select) => {
     if (select !== exceptSelect) {
       picker.wrapper.classList.remove("is-open");
       picker.button.setAttribute("aria-expanded", "false");
+      closeFloatingAlbumMenu(picker);
     }
   });
+  window.removeEventListener("scroll", handleAlbumMenuScroll);
+  window.removeEventListener("resize", handleAlbumMenuScroll);
 }
 
 function getAlbumSelectOptions(select) {
@@ -894,6 +1024,9 @@ function ensureAlbumPicker(select, placeholder) {
     closeAlbumPickers(nextOpen ? select : null);
     wrapper.classList.toggle("is-open", nextOpen);
     button.setAttribute("aria-expanded", String(nextOpen));
+    const picker = state.albumPickers.get(select);
+    if (nextOpen && picker) openFloatingAlbumMenu(picker);
+    else if (picker) closeFloatingAlbumMenu(picker);
   });
 
   menu.addEventListener("click", (event) => {
@@ -1968,6 +2101,13 @@ function finishDragSelection({ cancelled = false } = {}) {
   if (!drag) return;
 
   const wasActive = drag.active;
+  if (drag.active && drag.pointerId != null) {
+    try {
+      el.notesGrid.releasePointerCapture?.(drag.pointerId);
+    } catch (error) {
+      // 指针已经释放时会抛错，忽略即可
+    }
+  }
   stopDragSelectionAutoScroll();
   document.body.classList.remove("is-drag-selecting");
   el.selectionMarquee?.classList.remove("is-visible");
@@ -2007,7 +2147,9 @@ function handleNotesGridPointerDown(event) {
     baseSelectedIds: new Set(state.selectedIds),
     autoScrollFrame: 0,
   };
-  el.notesGrid.setPointerCapture?.(event.pointerId);
+  // 注意：这里不能立刻 setPointerCapture。捕获后 pointerup/click 会被重定向到网格元素，
+  // 卡片内部的点击（双击标题、标签 ×、专辑胶囊、拆图按钮…）就全都收不到了。
+  // 真正的拖拽开始（超过阈值）时再捕获。
 }
 
 function handleDragSelectionPointerMove(event) {
@@ -2022,6 +2164,7 @@ function handleDragSelectionPointerMove(event) {
 
   if (!drag.active) {
     drag.active = true;
+    el.notesGrid.setPointerCapture?.(event.pointerId);
     document.body.classList.add("is-drag-selecting");
     el.selectionMarquee?.classList.add("is-visible");
     startDragSelectionAutoScroll();
@@ -2077,12 +2220,73 @@ function renderNotes() {
     });
     cardEl.querySelector(".author-copy")?.addEventListener("click", (event) => {
       event.stopPropagation();
-      copyAuthorName(event.currentTarget);
+      event.preventDefault();
+      if (event.shiftKey) {
+        copyAuthorName(event.currentTarget);
+        return;
+      }
+      openAuthorProfile(event.currentTarget);
     });
+
+
     cardEl.querySelector(".split-images-button")?.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       openImagePicker(pageId);
+    });
+    cardEl.querySelector(".title")?.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      startTitleEdit(cardEl, pageId);
+    });
+    cardEl.querySelectorAll(".tag-editable").forEach((chip) => {
+      chip.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (state.tagRemoveModePageId === pageId) {
+          toggleTagRemoveSelection(pageId, chip.dataset.tag || "");
+        }
+      });
+    });
+    cardEl.querySelector(".tag-tool-add")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const value = window.prompt("输入要添加的标签（多个用逗号分隔）");
+      if (!value) return;
+      const tags = value.split(/[,，、\s]+/).map((item) => item.trim()).filter(Boolean);
+      tags.reduce(
+        (chain, tag) => chain.then(() => updateNoteTag(pageId, "add", tag)),
+        Promise.resolve()
+      );
+    });
+    cardEl.querySelector(".tag-tool-remove")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleTagRemoveMode(pageId);
+    });
+    cardEl.querySelectorAll(".album-chip").forEach((chip) => {
+      chip.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (state.albumRemoveModePageId === pageId) {
+          toggleAlbumRemoveSelection(pageId, chip.dataset.album || "");
+          return;
+        }
+        openAlbumPicker(pageId, chip, "move", { x: event.clientX, y: event.clientY });
+      });
+    });
+    cardEl.querySelector(".album-tool-add")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      state.albumRemoveModePageId = null;
+      state.albumRemoveSelection = new Set();
+      renderNotes();
+      openAlbumPicker(pageId, event.currentTarget, "append", { x: event.clientX, y: event.clientY });
+    });
+    cardEl.querySelector(".album-tool-remove")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleAlbumRemoveMode(pageId);
     });
     cardEl.addEventListener("click", (event) => {
       if (state.suppressNextCardClick) {
@@ -2094,6 +2298,306 @@ function renderNotes() {
       toggleSelection(pageId, cardEl, checkbox);
     });
   });
+}
+
+// ------------------------------------------------- 卡片内联编辑
+function startTitleEdit(cardEl, pageId) {
+  const titleEl = cardEl.querySelector(".title");
+  if (!titleEl || cardEl.querySelector(".title-edit-input")) return;
+  const original = titleEl.textContent || "";
+  const input = document.createElement("input");
+  input.className = "title-edit-input";
+  input.type = "text";
+  input.value = original;
+  input.maxLength = 200;
+  titleEl.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    const value = input.value.trim();
+    if (!save || !value || value === original) {
+      renderNotes();
+      return;
+    }
+    try {
+      await requestJson("/api/notes/title", {
+        method: "POST",
+        body: JSON.stringify({ page_id: pageId, title: value }),
+      });
+      const note = state.notes.find((item) => item.id === pageId);
+      if (note) note.title = value;
+      setMessage("标题已更新。", "success");
+    } catch (error) {
+      setMessage(error.message || "标题更新失败。", "error");
+    }
+    renderNotes();
+  };
+
+  input.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter") finish(true);
+    else if (event.key === "Escape") finish(false);
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (event) => event.stopPropagation());
+}
+
+function toggleTagRemoveMode(pageId) {
+  if (state.tagRemoveModePageId === pageId) {
+    const picked = Array.from(state.tagRemoveSelection || []);
+    if (picked.length) {
+      removeTagsFromNote(pageId, picked);
+      return;
+    }
+    state.tagRemoveModePageId = null;
+    state.tagRemoveSelection = new Set();
+    renderNotes();
+    setMessage("已退出标签删除模式。", "");
+    return;
+  }
+  state.tagRemoveModePageId = pageId;
+  state.tagRemoveSelection = new Set();
+  state.albumRemoveModePageId = null;
+  state.albumRemoveSelection = new Set();
+  renderNotes();
+  setMessage("点标签选中（变红），再点 － 删除；删除的标签会进回收站。", "");
+}
+
+function toggleTagRemoveSelection(pageId, tag) {
+  const name = String(tag || "").trim();
+  if (!name || state.tagRemoveModePageId !== pageId) return;
+  if (state.tagRemoveSelection.has(name)) {
+    state.tagRemoveSelection.delete(name);
+  } else {
+    state.tagRemoveSelection.add(name);
+  }
+  renderNotes();
+}
+
+async function removeTagsFromNote(pageId, tagNames) {
+  const names = Array.from(tagNames || []).filter(Boolean);
+  if (!names.length) return;
+  try {
+    for (const tag of names) {
+      await requestJson("/api/notes/tags", {
+        method: "POST",
+        body: JSON.stringify({ page_id: pageId, action: "remove", tag }),
+      });
+    }
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note) {
+      const current = splitTags(note.tags);
+      note.tags = current.filter((tag) => !names.includes(tag)).join(",");
+    }
+    state.tagRemoveModePageId = null;
+    state.tagRemoveSelection = new Set();
+    setMessage(`已移除 ${names.length} 个标签（可在回收站恢复）：${names.join("、")}`, "success");
+    renderNotes();
+  } catch (error) {
+    setMessage(error.message || "删除标签失败。", "error");
+  }
+}
+
+async function updateNoteTag(pageId, action, tag) {
+  const name = String(tag || "").trim();
+  if (!name) return;
+  try {
+    const result = await requestJson("/api/notes/tags", {
+      method: "POST",
+      body: JSON.stringify({ page_id: pageId, action, tag: name }),
+    });
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note && Array.isArray(result.tags)) note.tags = result.tags.join(",");
+    setMessage(result.message || "标签已更新。", "success");
+    renderNotes();
+  } catch (error) {
+    setMessage(error.message || "标签更新失败。", "error");
+  }
+}
+
+let albumPickerElement = null;
+
+function isInsideAlbumPicker(target) {
+  return Boolean(albumPickerElement && target && albumPickerElement.contains(target));
+}
+
+function handleAlbumPickerOutsideClick(event) {
+  // 点菜单内部（选择专辑、滚动条）不算“点外面”
+  if (isInsideAlbumPicker(event.target)) return;
+  closeAlbumPicker();
+}
+
+function handleAlbumPickerScroll(event) {
+  // 菜单自己滚动时不关闭；只有页面/网格滚动才关闭
+  if (isInsideAlbumPicker(event.target)) return;
+  closeAlbumPicker();
+}
+
+function closeAlbumPicker() {
+  if (!albumPickerElement) return;
+  albumPickerElement.remove();
+  albumPickerElement = null;
+  document.removeEventListener("click", handleAlbumPickerOutsideClick, true);
+  window.removeEventListener("resize", closeAlbumPicker);
+  window.removeEventListener("scroll", handleAlbumPickerScroll, true);
+}
+
+function openAlbumPicker(pageId, anchor, mode = "move", point = null) {
+  closeAlbumPicker();
+  const albums = (state.albums || []).map((album) => album.name || album).filter(Boolean);
+  if (!albums.length) {
+    setMessage("还没有可用专辑。", "error");
+    return;
+  }
+  const menu = document.createElement("div");
+  menu.className = "note-album-menu";
+  menu.innerHTML = albums
+    .map((name) => `<button type="button" data-album="${escapeAttr(name)}">${escapeHtml(name)}</button>`)
+    .join("");
+  document.body.appendChild(menu);
+  albumPickerElement = menu;
+
+  // 优先贴着鼠标点击的位置弹出，空间不够时向内收
+  const menuRect = menu.getBoundingClientRect();
+  const anchorRect = anchor?.getBoundingClientRect?.();
+  const originX = point?.x ?? anchorRect?.left ?? 12;
+  const originY = point?.y ?? (anchorRect ? anchorRect.bottom : 12);
+  let left = originX;
+  let top = originY + 6;
+  if (left + menuRect.width > window.innerWidth - 12) {
+    left = Math.max(12, window.innerWidth - menuRect.width - 12);
+  }
+  if (top + menuRect.height > window.innerHeight - 12) {
+    top = Math.max(12, originY - menuRect.height - 6);
+  }
+  menu.style.left = `${Math.max(12, left)}px`;
+  menu.style.top = `${Math.max(12, top)}px`;
+
+  menu.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-album]");
+    if (!button) return;
+    const albumName = button.dataset.album;
+    closeAlbumPicker();
+    if (mode === "append") {
+      await addNoteToAlbum(pageId, albumName);
+    } else {
+      await moveNoteToAlbum(pageId, albumName);
+    }
+  });
+
+  window.setTimeout(() => {
+    document.addEventListener("click", handleAlbumPickerOutsideClick, true);
+    window.addEventListener("resize", closeAlbumPicker);
+    window.addEventListener("scroll", handleAlbumPickerScroll, true);
+  }, 0);
+}
+
+function toggleAlbumRemoveMode(pageId) {
+  closeAlbumPicker();
+  if (state.albumRemoveModePageId === pageId) {
+    const picked = Array.from(state.albumRemoveSelection || []);
+    if (picked.length) {
+      removeAlbumsFromNote(pageId, picked);
+      return;
+    }
+    state.albumRemoveModePageId = null;
+    state.albumRemoveSelection = new Set();
+    renderNotes();
+    setMessage("已退出移除模式。", "");
+    return;
+  }
+  state.albumRemoveModePageId = pageId;
+  state.albumRemoveSelection = new Set();
+  renderNotes();
+  setMessage("点专辑选中（变红），再点 － 删除。", "");
+}
+
+function toggleAlbumRemoveSelection(pageId, albumName) {
+  const name = String(albumName || "").trim();
+  if (!name) return;
+  if (state.albumRemoveModePageId !== pageId) return;
+  if (state.albumRemoveSelection.has(name)) {
+    state.albumRemoveSelection.delete(name);
+  } else {
+    state.albumRemoveSelection.add(name);
+  }
+  renderNotes();
+}
+
+async function removeAlbumsFromNote(pageId, albumNames) {
+  const names = Array.from(albumNames || []).filter(Boolean);
+  if (!names.length) return;
+  try {
+    for (const name of names) {
+      await requestJson("/api/notes/add-to-album", {
+        method: "POST",
+        body: JSON.stringify({ page_ids: [pageId], album_name: name, mode: "remove" }),
+      });
+    }
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note) note.albums = (note.albums || []).filter((item) => !names.includes(item));
+    state.albumRemoveModePageId = null;
+    state.albumRemoveSelection = new Set();
+    setMessage(`已移除 ${names.length} 个专辑：${names.join("、")}`, "success");
+    renderNotes();
+  } catch (error) {
+    setMessage(error.message || "移除专辑失败。", "error");
+  }
+}
+
+async function addNoteToAlbum(pageId, albumName) {
+  try {
+    const result = await requestJson("/api/notes/add-to-album", {
+      method: "POST",
+      body: JSON.stringify({ page_ids: [pageId], album_name: albumName, mode: "append" }),
+    });
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note) {
+      note.albums = Array.from(new Set([...(note.albums || []), albumName]));
+    }
+    setMessage(result?.message || `已添加专辑：${albumName}`, "success");
+    renderNotes();
+  } catch (error) {
+    setMessage(error.message || "添加专辑失败。", "error");
+  }
+}
+
+async function removeNoteFromAlbum(pageId, albumName) {
+  if (!albumName) return;
+  try {
+    const result = await requestJson("/api/notes/add-to-album", {
+      method: "POST",
+      body: JSON.stringify({ page_ids: [pageId], album_name: albumName, mode: "remove" }),
+    });
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note) {
+      note.albums = (note.albums || []).filter((item) => item !== albumName);
+    }
+    setMessage(result?.message || `已移除专辑：${albumName}`, "success");
+    renderNotes();
+  } catch (error) {
+    setMessage(error.message || "移除专辑失败。", "error");
+  }
+}
+
+async function moveNoteToAlbum(pageId, albumName) {
+  try {
+    const result = await requestJson("/api/notes/add-to-album", {
+      method: "POST",
+      body: JSON.stringify({ page_ids: [pageId], album_name: albumName, mode: "move" }),
+    });
+    const note = state.notes.find((item) => item.id === pageId);
+    if (note) note.albums = [albumName];
+    setMessage(`已移到专辑：${albumName}`, "success");
+    renderNotes();
+    if (result && result.failed) setMessage(result.message || "部分笔记更新失败。", "error");
+  } catch (error) {
+    setMessage(error.message || "切换专辑失败。", "error");
+  }
 }
 
 async function writeClipboardText(text) {
@@ -2118,6 +2622,396 @@ async function writeClipboardText(text) {
     typeof document.execCommand === "function" && document.execCommand("copy");
   textarea.remove();
   if (!copied) throw new Error("浏览器未允许复制");
+}
+
+function ensureVideoOverlay() {
+  let overlay = document.querySelector("#localVideoOverlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "localVideoOverlay";
+  overlay.className = "video-overlay";
+  overlay.innerHTML = `
+    <div class="video-player-box" role="dialog" aria-modal="true">
+      <header class="video-player-head">
+        <strong id="localVideoTitle">视频</strong>
+        <button id="localVideoClose" class="video-player-close" type="button" aria-label="关闭">×</button>
+      </header>
+      <video id="localVideoPlayer" controls playsinline preload="metadata"></video>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  const close = () => {
+    const video = overlay.querySelector("#localVideoPlayer");
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    overlay.classList.remove("is-open");
+    document.body.classList.remove("lightbox-open");
+  };
+  overlay.querySelector("#localVideoClose").addEventListener("click", close);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) close();
+  });
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+  });
+  return overlay;
+}
+
+function openVideoPlayer(url, title = "视频") {
+  if (!url) return;
+  const overlay = ensureVideoOverlay();
+  overlay.querySelector("#localVideoTitle").textContent = title || "视频";
+  const video = overlay.querySelector("#localVideoPlayer");
+  video.src = url;
+  overlay.classList.add("is-open");
+  document.body.classList.add("lightbox-open");
+  video.play().catch(() => {});
+}
+
+function ensureVideoSplitModal() {
+  let overlay = document.querySelector("#videoSplitOverlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "videoSplitOverlay";
+  overlay.className = "video-split-overlay";
+  overlay.innerHTML = `
+    <div class="video-split-panel" role="dialog" aria-modal="true">
+      <header class="video-split-head">
+        <strong id="videoSplitTitle">视频拆分</strong>
+        <div class="video-split-head-actions">
+          <button id="videoSplitClose" class="materials-btn" type="button">关闭</button>
+        </div>
+      </header>
+      <div class="video-split-body">
+        <div class="video-split-left">
+          <video id="videoSplitPlayer" controls playsinline preload="metadata"></video>
+        </div>
+        <div class="video-split-right">
+          <div class="video-split-toolbar">
+            <button id="videoSplitCapture" class="materials-btn materials-btn-primary" type="button">截取当前帧</button>
+            <button id="videoSplitSaveStoryboard" class="materials-btn" type="button">保存分镜</button>
+            <span id="videoSplitHint">播放到想要的画面，点「截取当前帧」，再点「加入拆图」。</span>
+          </div>
+          <div id="videoSplitFrames" class="video-split-frames">
+            <div id="videoSplitCurrent" class="video-split-current"></div>
+            <div id="videoSplitGrid" class="video-split-grid"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  const close = () => {
+    const video = overlay.querySelector("#videoSplitPlayer");
+    video.pause();
+    overlay.classList.remove("is-open");
+    document.body.classList.remove("lightbox-open");
+    state.videoSplit = null;
+  };
+  overlay.querySelector("#videoSplitClose").addEventListener("click", close);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) close();
+  });
+  overlay.querySelector("#videoSplitCapture").addEventListener("click", captureVideoFrame);
+  overlay.querySelector("#videoSplitSaveStoryboard").addEventListener("click", saveVideoStoryboard);
+  overlay.querySelector("#videoSplitFrames").addEventListener("click", (event) => {
+    const select = event.target.closest("[data-frame-select]");
+    if (select) {
+      state.videoSplit.currentUrl = select.dataset.frameSelect;
+      renderVideoSplitFrames();
+      return;
+    }
+    const edit = event.target.closest("[data-shot-edit]");
+    if (edit) {
+      openShotEditor(edit.dataset.shotEdit);
+      return;
+    }
+    const add = event.target.closest("[data-add-frame]");
+    if (add) {
+      const frame = state.videoSplit?.frames?.find((item) => item.url === add.dataset.addFrame);
+      if (frame) addFrameToPicker(frame);
+      return;
+    }
+    const remove = event.target.closest("[data-remove-frame]");
+    if (remove) {
+      const url = remove.dataset.removeFrame;
+      state.videoSplit.frames = state.videoSplit.frames.filter((item) => item.url !== url);
+      if (state.videoSplit.currentUrl === url) state.videoSplit.currentUrl = "";
+      renderVideoSplitFrames();
+      fetch("/api/videos/frame/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note_url: state.videoSplit.noteUrl, url }),
+      }).catch(() => {});
+    }
+  });
+  return overlay;
+}
+
+function openVideoSplit(noteUrl, title, videoUrl, pageId = "") {
+  if (!noteUrl || !videoUrl) return;
+  const overlay = ensureVideoSplitModal();
+  state.videoSplit = { noteUrl, title, videoUrl, pageId, frames: [] };
+  overlay.querySelector("#videoSplitTitle").textContent = `视频拆分 · ${title || ""}`;
+  overlay.querySelector("#videoSplitHint").textContent =
+    "播放到想要的画面，点「截取当前帧」，再点「加入拆图」。";
+  overlay.querySelector("#videoSplitCurrent").innerHTML = "";
+  overlay.querySelector("#videoSplitGrid").innerHTML =
+    '<div class="video-split-empty">正在读取已保存的截帧…</div>';
+  fetch(`/api/videos/frames?note_url=${encodeURIComponent(noteUrl)}`)
+    .then((response) => response.json())
+    .then((data) => {
+      if (!data.ok) return;
+      state.videoSplit.frames = data.frames || [];
+      state.videoSplit.currentUrl = (data.frames || [])[0]?.url || "";
+      renderVideoSplitFrames();
+    })
+    .catch(() => {
+      renderVideoSplitFrames();
+    });
+  const video = overlay.querySelector("#videoSplitPlayer");
+  video.src = videoUrl;
+  overlay.classList.add("is-open");
+  document.body.classList.add("lightbox-open");
+  video.play().catch(() => {});
+}
+
+async function saveVideoStoryboard() {
+  const split = state.videoSplit;
+  if (!split?.noteUrl) return;
+  const overlay = ensureVideoSplitModal();
+  const hint = overlay.querySelector("#videoSplitHint");
+  const button = overlay.querySelector("#videoSplitSaveStoryboard");
+  button.disabled = true;
+  hint.textContent = "正在保存分镜到素材库…";
+  try {
+    const response = await fetch("/api/videos/storyboard/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_url: split.noteUrl, page_id: split.pageId || "" }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+    hint.textContent = data.message || "分镜已保存到素材库·视频。";
+  } catch (error) {
+    hint.textContent = error.message || "保存失败";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function captureVideoFrame() {
+  const split = state.videoSplit;
+  if (!split) return;
+  const overlay = ensureVideoSplitModal();
+  const video = overlay.querySelector("#videoSplitPlayer");
+  const button = overlay.querySelector("#videoSplitCapture");
+  const hint = overlay.querySelector("#videoSplitHint");
+  button.disabled = true;
+  hint.textContent = "正在截帧…";
+  try {
+    const response = await fetch("/api/videos/frame", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ note_url: split.noteUrl, seconds: video.currentTime || 0 }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error || "截帧失败");
+    split.frames.unshift(data.frame);
+    split.currentUrl = data.frame.url;
+    renderVideoSplitFrames();
+    hint.textContent = `已截取 ${Number(data.frame.seconds).toFixed(1)}s 的画面。`;
+  } catch (error) {
+    hint.textContent = error.message || "截帧失败";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function videoSplitSummary(shot) {
+  if (!shot || !shot.index) return "点击设置分镜";
+  return `#${shot.index} ${shot.size || ""}${shot.angle ? " · " + shot.angle : ""}${
+    shot.move ? " · " + shot.move : ""
+  }`;
+}
+
+function renderVideoSplitFrames() {
+  const overlay = ensureVideoSplitModal();
+  const frames = state.videoSplit?.frames || [];
+  const currentBox = overlay.querySelector("#videoSplitCurrent");
+  const grid = overlay.querySelector("#videoSplitGrid");
+  if (!frames.length) {
+    state.videoSplit.currentUrl = "";
+    currentBox.innerHTML = "";
+    grid.innerHTML = '<div class="video-split-empty">还没有截帧，播放后点「截取当前帧」。</div>';
+    return;
+  }
+  let current = frames.find((frame) => frame.url === state.videoSplit.currentUrl);
+  if (!current) current = frames[0];
+  state.videoSplit.currentUrl = current.url;
+  const shot = current.shot || {};
+  const note = shot.note
+    ? `<span class="video-split-frame-note">${escapeHtml(shot.note)}</span>`
+    : "";
+  currentBox.innerHTML = `
+    <img class="video-split-current-img" src="${escapeAttr(current.url)}" alt="当前帧" />
+    <button class="video-split-frame-meta" type="button" data-shot-edit="${escapeAttr(
+      current.url
+    )}" title="点击设置分镜">
+      <span class="video-split-frame-time">当前帧 · ${Number(current.seconds).toFixed(1)}s</span>
+      <span class="video-split-frame-shot">${escapeHtml(videoSplitSummary(shot))}</span>
+      ${note}
+    </button>
+    <div class="video-split-frame-actions">
+      <button class="materials-btn" type="button" data-shot-edit="${escapeAttr(current.url)}">分镜</button>
+      <button class="materials-btn materials-btn-primary" type="button" data-add-frame="${escapeAttr(
+        current.url
+      )}">加入拆图</button>
+      <button class="materials-btn materials-btn-danger" type="button" data-remove-frame="${escapeAttr(
+        current.url
+      )}">删除</button>
+    </div>
+  `;
+  const ordered = [...frames].sort((a, b) => {
+    const ai = Number(a.shot?.index) || 0;
+    const bi = Number(b.shot?.index) || 0;
+    if (ai && bi) return ai - bi;
+    if (ai) return -1;
+    if (bi) return 1;
+    return (Number(a.seconds) || 0) - (Number(b.seconds) || 0);
+  });
+  grid.innerHTML = ordered
+    .map((frame) => {
+      const index = Number(frame.shot?.index) || 0;
+      const label = index ? `#${index} · ${Number(frame.seconds).toFixed(1)}s` : `${Number(frame.seconds).toFixed(1)}s`;
+      return `
+        <button class="video-split-thumb${
+          frame.url === current.url ? " is-current" : ""
+        }" type="button" data-frame-select="${escapeAttr(frame.url)}" title="${escapeHtml(
+        `${label} · ${videoSplitSummary(frame.shot)}`
+      )}">
+          <img src="${escapeAttr(frame.url)}" alt="" loading="lazy" />
+          <span>${escapeHtml(label)}</span>
+        </button>
+      `;
+    })
+    .join("");
+}
+function addFrameToPicker(frame) {
+  if (!frame?.url) return;
+  const nextIndex =
+    Math.max(0, ...(state.imagePickerImages || []).map((item) => Number(item.index) || 0)) + 1;
+  const image = {
+    index: nextIndex,
+    source_url: frame.url,
+    local_url: frame.url,
+    captured_from_video: true,
+    captured_seconds: frame.seconds,
+    captured_shot: frame.shot || null,
+  };
+  state.imagePickerImages = [...(state.imagePickerImages || []), image];
+  state.selectedImageKeys.add(imageKey(image));
+  renderImagePicker();
+  setImageMaterialNotice(`已把 ${Number(frame.seconds).toFixed(1)}s 的截帧加入拆图列表，勾选后保存素材。`, "success");
+}
+const SHOT_SIZES = ["远景", "全景", "中景", "近景", "特写"];
+const SHOT_ANGLES = ["平视", "俯拍", "仰拍", "侧拍"];
+const SHOT_MOVES = ["固定", "推", "拉", "摇", "移", "跟"];
+
+function ensureShotEditor() {
+  let overlay = document.querySelector("#shotEditorOverlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "shotEditorOverlay";
+  overlay.className = "shot-editor-overlay";
+  overlay.innerHTML = `
+    <div class="shot-editor-panel" role="dialog" aria-modal="true">
+      <strong>设置分镜</strong>
+      <label>镜头序号 <input id="shotEditorIndex" type="number" min="1" step="1" /></label>
+      <label>景别
+        <select id="shotEditorSize">${SHOT_SIZES.map((v) => `<option>${v}</option>`).join("")}</select>
+      </label>
+      <label>机位
+        <select id="shotEditorAngle">${SHOT_ANGLES.map((v) => `<option>${v}</option>`).join("")}</select>
+      </label>
+      <label>运镜
+        <select id="shotEditorMove">${SHOT_MOVES.map((v) => `<option>${v}</option>`).join("")}</select>
+      </label>
+      <label class="is-note">备注
+        <textarea id="shotEditorNote" rows="2" placeholder="这张画面的补充说明"></textarea>
+      </label>
+      <div class="shot-editor-actions">
+        <button id="shotEditorSave" class="materials-btn materials-btn-primary" type="button">保存</button>
+        <button id="shotEditorCancel" class="materials-btn" type="button">取消</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  overlay.querySelector("#shotEditorCancel").addEventListener("click", () => {
+    overlay.classList.remove("is-open");
+  });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) overlay.classList.remove("is-open");
+  });
+  overlay.querySelector("#shotEditorSave").addEventListener("click", async () => {
+    const frame = state.videoSplit?.frames?.find((item) => item.url === overlay.dataset.frameUrl);
+    if (!frame) return;
+    const shot = {
+      index: Math.max(1, parseInt(overlay.querySelector("#shotEditorIndex").value, 10) || 1),
+      size: overlay.querySelector("#shotEditorSize").value,
+      angle: overlay.querySelector("#shotEditorAngle").value,
+      move: overlay.querySelector("#shotEditorMove").value,
+      note: overlay.querySelector("#shotEditorNote").value.trim(),
+    };
+    try {
+      const response = await fetch("/api/videos/frame/shot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note_url: state.videoSplit.noteUrl, url: frame.url, shot }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
+      frame.shot = shot;
+      overlay.classList.remove("is-open");
+      renderVideoSplitFrames();
+      ensureVideoSplitModal().querySelector("#videoSplitHint").textContent = data.message || "分镜信息已保存。";
+    } catch (error) {
+      ensureVideoSplitModal().querySelector("#videoSplitHint").textContent = error.message || "保存失败";
+    }
+  });
+  return overlay;
+}
+
+function openShotEditor(frameUrl) {
+  const frame = state.videoSplit?.frames?.find((item) => item.url === frameUrl);
+  if (!frame) return;
+  const overlay = ensureShotEditor();
+  overlay.dataset.frameUrl = frameUrl;
+  const shot = frame.shot || {};
+  overlay.querySelector("#shotEditorIndex").value = shot.index || String((state.videoSplit.frames || []).length);
+  overlay.querySelector("#shotEditorSize").value = shot.size || "中景";
+  overlay.querySelector("#shotEditorAngle").value = shot.angle || "平视";
+  overlay.querySelector("#shotEditorMove").value = shot.move || "固定";
+  overlay.querySelector("#shotEditorNote").value = shot.note || "";
+  overlay.classList.add("is-open");
+}
+function openAuthorProfile(button) {
+  const author = String(button.dataset.author || "").trim();
+  const noteUrl = String(button.dataset.noteUrl || "").trim();
+  const authorUrl = String(button.dataset.authorUrl || "").trim();
+  if (!author) return;
+  if (authorUrl) {
+    window.open(authorUrl, "_blank", "noopener,noreferrer");
+    setMessage(`已打开作者主页：${author}`, "success");
+    return;
+  }
+  const isDouyin = /douyin\.com/i.test(noteUrl);
+  const target = isDouyin
+    ? `https://www.douyin.com/search/${encodeURIComponent(author)}?type=user`
+    : `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(author)}&source=web_explore_feed`;
+  window.open(target, "_blank", "noopener,noreferrer");
+  setMessage(`该笔记还没存作者主页，已在${isDouyin ? "抖音" : "小红书"}搜索：${author}`, "success");
 }
 
 async function copyAuthorName(button) {
@@ -2285,6 +3179,7 @@ function setImageMaterialNotice(message = "", type = "", links = []) {
 }
 
 function renderImagePicker() {
+  ensurePickerUploadButton();
   const note = getNoteById(state.imagePickerNoteId);
   el.imagePickerTitle.textContent = note?.title || "摄影拆图";
   el.imagePickerSubtitle.textContent = note?.author
@@ -2296,9 +3191,23 @@ function renderImagePicker() {
   el.saveMaterialsButton.disabled =
     state.imagePickerBusy || state.selectedImageKeys.size === 0;
 
+  const video = note?.local_video;
+  const videoTile = video
+    ? `
+        <div class="image-tile is-video" data-note-url="${escapeAttr(note?.url || "")}" data-note-page-id="${escapeAttr(note?.id || "")}" data-video-url="${escapeAttr(video.video_url)}" data-video-title="${escapeAttr(
+        note?.title || "视频"
+      )}" title="点击播放视频">
+          <img class="image-tile-preview" src="${escapeAttr(note?.cover_local || note?.cover || "")}" referrerpolicy="no-referrer" loading="lazy" alt="视频" />
+          <span class="video-tile-play" aria-hidden="true">▶</span>
+          <span class="image-tile-index">视频</span>
+        </div>
+      `
+    : "";
+
   if (!state.imagePickerImages.length) {
     el.imagePickerGrid.innerHTML =
-      '<div class="image-picker-empty">没有提取到图片。可以点“重新提取图片”，也可以点击上方粘贴区后按 Ctrl+V 加入剪切板图片。</div>';
+      videoTile ||
+      '<div class="image-picker-empty">没有提取到图片。可以点“重新提取图片”，也可以点“上传图片”或在上方粘贴区按 Ctrl+V 加入图片。</div>';
     return;
   }
 
@@ -2312,10 +3221,1183 @@ function renderImagePicker() {
           <img class="image-tile-preview" src="${escapeAttr(preview)}" referrerpolicy="no-referrer" loading="lazy" alt="第 ${image.index} 张图片" />
           <input type="checkbox" ${isSelected ? "checked" : ""} aria-label="选择第 ${image.index} 张图片" />
           <span class="image-tile-index">#${image.index}</span>
+          ${image.captured_shot ? `<span class="image-tile-shot">#${image.captured_shot.index} ${escapeAttr(image.captured_shot.size)}</span>` : ""}
+          <button class="image-tile-remove" type="button" data-remove-key="${escapeAttr(key)}" aria-label="移除第 ${image.index} 张图片" title="从待保存列表移除">×</button>
         </div>
       `;
     })
     .join("");
+
+  if (videoTile) {
+    el.imagePickerGrid.innerHTML = videoTile + el.imagePickerGrid.innerHTML;
+  }
+}
+
+function ensurePickerUploadButton() {
+  const toolbar = document.querySelector(".image-picker-toolbar");
+  if (!toolbar || document.querySelector("#imagePickerUploadButton")) return;
+  let actions = toolbar.querySelector(".image-picker-toolbar-actions");
+  if (!actions) {
+    actions = document.createElement("div");
+    actions.className = "image-picker-toolbar-actions";
+    toolbar.querySelectorAll("button").forEach((btn) => actions.appendChild(btn));
+    toolbar.appendChild(actions);
+  }
+  const button = document.createElement("button");
+  button.id = "imagePickerUploadButton";
+  button.type = "button";
+  button.className = "secondary-button";
+  button.textContent = "上传图片";
+  button.title = "从本地选择图片加入待保存列表";
+  const input = ensurePickerUploadInput();
+  button.addEventListener("click", () => input.click());
+  actions.appendChild(button);
+}
+
+function ensurePickerUploadInput() {
+  let input = document.querySelector("#imagePickerUploadInput");
+  if (input) return input;
+  input = document.createElement("input");
+  input.type = "file";
+  input.accept = "image/*";
+  input.multiple = true;
+  input.id = "imagePickerUploadInput";
+  input.hidden = true;
+  input.addEventListener("change", async () => {
+    const files = Array.from(input.files || []);
+    input.value = "";
+    if (files.length) await addImageFilesToPicker(files, { source: "upload" });
+  });
+  document.body.appendChild(input);
+  return input;
+}
+
+function removePickerImage(key) {
+  const index = state.imagePickerImages.findIndex((image) => imageKey(image) === key);
+  if (index < 0) return;
+  const [removed] = state.imagePickerImages.splice(index, 1);
+  state.selectedImageKeys.delete(key);
+  if (state.imagePreviewKey === key) {
+    closeImagePreview();
+  }
+  renderImagePicker();
+  setImageMaterialNotice(`已从待保存列表移除第 ${removed?.index ?? ""} 张图片。`, "success");
+
+  const sourceUrl = String(removed?.source_url || "");
+  const persistKey = removed?.asset_id || (sourceUrl && !sourceUrl.startsWith("data:") ? sourceUrl : "");
+  if (state.imagePickerNoteId && persistKey) {
+    // 记到服务端，重新打开拆图时不再出现
+    requestJson("/api/notes/images/hide", {
+      method: "POST",
+      body: JSON.stringify({ page_id: state.imagePickerNoteId, key: persistKey }),
+    }).catch(() => {});
+  }
+  if (removed?.source_url) {
+    requestJson("/api/trash/picker", {
+      method: "POST",
+      body: JSON.stringify({
+        note_page_id: state.imagePickerNoteId || "",
+        title: removed.title || `拆图图片 #${removed.index || ""}`,
+        source_url: removed.source_url,
+        index: removed.index || null,
+        key: persistKey,
+      }),
+    }).catch(() => {});
+  }
+}
+
+// ------------------------------------------------------------------ 回收站
+function formatTrashTime(timestamp) {
+  const date = new Date(Number(timestamp || 0) * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function ensureTrashOverlay() {
+  let overlay = document.querySelector("#trashOverlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "trashOverlay";
+  overlay.className = "trash-overlay";
+  overlay.innerHTML = `
+    <div class="trash-panel" role="dialog" aria-modal="true" aria-labelledby="trashTitle">
+      <header class="trash-header">
+        <div>
+          <h2 id="trashTitle">回收站</h2>
+          <p class="trash-hint">删除的内容保留 <strong>30 天</strong>，到期自动清理。</p>
+        </div>
+        <button class="trash-close" type="button" aria-label="关闭回收站">×</button>
+      </header>
+      <div class="trash-list" id="trashList"></div>
+      <footer class="trash-footer">
+        <span id="trashMeta" class="trash-hint"></span>
+        <button id="trashEmptyButton" class="secondary-button" type="button">清空回收站</button>
+      </footer>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay || event.target.closest(".trash-close")) {
+      overlay.classList.remove("is-open");
+    }
+  });
+  overlay.querySelector("#trashEmptyButton").addEventListener("click", emptyTrash);
+  overlay.addEventListener("click", (event) => {
+    const restoreButton = event.target.closest("[data-trash-restore]");
+    if (restoreButton) {
+      restoreTrashItem(restoreButton.dataset.trashRestore);
+      return;
+    }
+    const deleteButton = event.target.closest("[data-trash-delete]");
+    if (deleteButton) {
+      deleteTrashItem(deleteButton.dataset.trashDelete);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && overlay.classList.contains("is-open")) {
+      overlay.classList.remove("is-open");
+    }
+  });
+  return overlay;
+}
+
+function trashThumb(item) {
+  if (item.image_file) return `/trash-images/${item.image_file}`;
+  if (item.image_url && !item.image_url.startsWith("data:")) return item.image_url;
+  return "";
+}
+
+function renderTrash(items) {
+  const overlay = ensureTrashOverlay();
+  const list = overlay.querySelector("#trashList");
+  const meta = overlay.querySelector("#trashMeta");
+  const kindLabels = { note: "笔记", material: "摄影素材", picker_image: "拆图图片", tag: "标签" };
+  meta.textContent = items.length ? `共 ${items.length} 项` : "";
+  if (!items.length) {
+    list.innerHTML = '<div class="trash-empty">回收站是空的。</div>';
+    return;
+  }
+  list.innerHTML = items
+    .map((item) => {
+      const thumb = trashThumb(item);
+      const label = kindLabels[item.kind] || item.kind;
+      return `
+        <article class="trash-item" data-trash-id="${escapeAttr(item.id)}">
+          <div class="trash-thumb">${thumb ? `<img src="${escapeAttr(thumb)}" alt="" referrerpolicy="no-referrer" />` : '<span>无预览</span>'}</div>
+          <div class="trash-body">
+            <div class="trash-title" title="${escapeAttr(item.title || "")}">${escapeHtml(item.title || "未命名")}</div>
+            <div class="trash-sub">
+              <span class="trash-kind">${escapeHtml(label)}</span>
+              <span>删除于 ${formatTrashTime(item.deleted_at)}</span>
+              <span>还剩 ${item.days_left} 天</span>
+            </div>
+          </div>
+          <div class="trash-actions">
+            <button class="secondary-button" type="button" data-trash-restore="${escapeAttr(item.id)}">恢复</button>
+            <button class="secondary-button is-danger" type="button" data-trash-delete="${escapeAttr(item.id)}">彻底删除</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function openTrash() {
+  const overlay = ensureTrashOverlay();
+  overlay.classList.add("is-open");
+  const list = overlay.querySelector("#trashList");
+  list.innerHTML = '<div class="trash-empty">正在加载...</div>';
+  try {
+    const data = await requestJson("/api/trash");
+    renderTrash(data.items || []);
+  } catch (error) {
+    list.innerHTML = `<div class="trash-empty">${escapeHtml(error.message || "加载失败")}</div>`;
+  }
+}
+
+async function restoreTrashItem(id) {
+  try {
+    const result = await requestJson("/api/trash/restore", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+    if (result.kind === "picker_image" && result.item) {
+      await restorePickerImage(result.item);
+    }
+    setMessage(result.message || "已恢复。", "success");
+    await openTrash();
+    if (result.kind !== "picker_image") await loadNotes();
+  } catch (error) {
+    setMessage(error.message || "恢复失败。", "error");
+  }
+}
+
+async function restorePickerImage(item) {
+  const pageId = item.note_page_id;
+  if (!pageId) {
+    setMessage("这条图片缺少来源笔记，无法恢复到拆图列表。", "error");
+    return;
+  }
+  const unhideKey = item.extra?.key || item.source_url || "";
+  if (unhideKey) {
+    await requestJson("/api/notes/images/unhide", {
+      method: "POST",
+      body: JSON.stringify({ page_id: pageId, key: unhideKey }),
+    }).catch(() => {});
+  }
+  const modal = document.querySelector("#imagePickerModal");
+  if (!modal?.classList.contains("is-open") || state.imagePickerNoteId !== pageId) {
+    await openImagePicker(pageId);
+  }
+  const index = Number(item.image_index) || nextPastedImageIndex();
+  const existing = state.imagePickerImages.find(
+    (image) => String(image.index) === String(index) || image.source_url === item.source_url
+  );
+  if (existing) {
+    state.selectedImageKeys.add(imageKey(existing));
+    renderImagePicker();
+    setImageMaterialNotice("这张图片已经在拆图列表里，已为你勾选。", "success");
+    return;
+  }
+  const image = {
+    client_id: `restored-${Date.now()}`,
+    source_url: item.source_url,
+    local_url: item.source_url,
+    index,
+    title: item.title || `拆图图片 #${index}`,
+    restored: true,
+  };
+  state.imagePickerImages = [...state.imagePickerImages, image];
+  state.selectedImageKeys.add(imageKey(image));
+  renderImagePicker();
+  setImageMaterialNotice("已把这张图片恢复到拆图列表。", "success");
+}
+
+async function deleteTrashItem(id) {
+  try {
+    await requestJson("/api/trash/delete", { method: "POST", body: JSON.stringify({ id }) });
+    await openTrash();
+  } catch (error) {
+    setMessage(error.message || "删除失败。", "error");
+  }
+}
+
+async function emptyTrash() {
+  if (!window.confirm("确定清空回收站？清空后不可在这里恢复。")) return;
+  try {
+    await requestJson("/api/trash/empty", { method: "POST", body: "{}" });
+    await openTrash();
+    setMessage("回收站已清空。", "success");
+  } catch (error) {
+    setMessage(error.message || "清空失败。", "error");
+  }
+}
+
+let imagePreviewFormHome = null;
+
+// ------------------------------------------------------- 大图标注（框选/画笔/文字）
+const ANNOTATE_COLORS = ["#ff3b30", "#ffd60a", "#30d158", "#0a84ff", "#ffffff", "#111111"];
+const ANNOTATE_WIDTHS = [2, 4, 8, 14];
+const ANNOTATE_OPACITIES = [0.3, 0.5, 0.75, 1];
+
+function annotationStoreKey() {
+  return state.imagePreviewKey || "";
+}
+
+function currentAnnotations() {
+  const key = annotationStoreKey();
+  return (state.imageAnnotations[key] = state.imageAnnotations[key] || []);
+}
+
+function newAnnotationId() {
+  return `a${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function measureTextWidth(text, size, weight = 600) {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  ctx.font = `${weight} ${size}px -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif`;
+  return ctx.measureText(text).width;
+}
+
+function annotationHandles(item, ir, ox, oy) {
+  const box = annotationBounds(item, ir, ox, oy);
+  return {
+    box,
+    points: {
+      n: { x: box.x + box.w / 2, y: box.y },
+      ne: { x: box.x + box.w, y: box.y },
+      s: { x: box.x + box.w / 2, y: box.y + box.h },
+      w: { x: box.x, y: box.y + box.h / 2 },
+      e: { x: box.x + box.w, y: box.y + box.h / 2 },
+    },
+  };
+}
+
+function annotationBounds(item, ir, ox, oy) {
+  if (item.type === "rect" || item.type === "ellipse") {
+    return { x: ox + item.x * ir.width, y: oy + item.y * ir.height, w: item.w * ir.width, h: item.h * ir.height };
+  }
+  if (item.type === "line" || item.type === "arrow") {
+    const x1 = ox + item.x1 * ir.width;
+    const y1 = oy + item.y1 * ir.height;
+    const x2 = ox + item.x2 * ir.width;
+    const y2 = oy + item.y2 * ir.height;
+    return {
+      x: Math.min(x1, x2),
+      y: Math.min(y1, y2),
+      w: Math.max(2, Math.abs(x2 - x1)),
+      h: Math.max(2, Math.abs(y2 - y1)),
+    };
+  }
+  if (item.type === "pen" || item.type === "erase") {
+    let minX = 1, minY = 1, maxX = 0, maxY = 0;
+    item.points.forEach((point) => {
+      minX = Math.min(minX, point.x);
+      minY = Math.min(minY, point.y);
+      maxX = Math.max(maxX, point.x);
+      maxY = Math.max(maxY, point.y);
+    });
+    return {
+      x: ox + minX * ir.width,
+      y: oy + minY * ir.height,
+      w: Math.max(2, (maxX - minX) * ir.width),
+      h: Math.max(2, (maxY - minY) * ir.height),
+    };
+  }
+  const size = Math.max(10, (item.size || 0.03) * ir.height);
+  return {
+    x: ox + item.x * ir.width,
+    y: oy + item.y * ir.height,
+    w: measureTextWidth(item.text || "", size, item.fontWeight || 600),
+    h: size * 1.2,
+  };
+}
+
+function redrawAnnotations() {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (!overlay) return;
+  const stage = overlay.querySelector(".image-preview-stage");
+  const canvas = overlay.querySelector(".image-annotate-canvas");
+  const img = overlay.querySelector(".image-preview-img");
+  if (!stage || !canvas || !img) return;
+
+  const sr = stage.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.round(sr.width * dpr));
+  canvas.height = Math.max(1, Math.round(sr.height * dpr));
+  canvas.style.width = `${sr.width}px`;
+  canvas.style.height = `${sr.height}px`;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, sr.width, sr.height);
+
+  if (!state.annotationVisible) return;
+  const ir = img.getBoundingClientRect();
+  if (!ir.width) return;
+  const ox = ir.left - sr.left;
+  const oy = ir.top - sr.top;
+
+  const drawItem = (item, isDraft = false) => {
+    const color = item.color || "#ff3b30";
+    const width = item.lineWidth || 3;
+    ctx.globalAlpha = 1;
+    if (item.type === "erase") {
+      const brush = Math.max(4, (item.sizeN || 0.02) * ir.width);
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.globalAlpha = item.opacity ?? 1;
+      ctx.strokeStyle = "#000";
+      ctx.fillStyle = "#000";
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = brush;
+      const pts = item.points.map((point) => ({
+        x: ox + point.x * ir.width,
+        y: oy + point.y * ir.height,
+      }));
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(pts[0].x, pts[0].y, brush / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+      ctx.restore();
+      return;
+    }
+    if (item.type === "rect") {
+      const box = annotationBounds(item, ir, ox, oy);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.strokeRect(box.x, box.y, box.w, box.h);
+    } else if (item.type === "ellipse") {
+      const box = annotationBounds(item, ir, ox, oy);
+      ctx.beginPath();
+      ctx.ellipse(box.x + box.w / 2, box.y + box.h / 2, Math.max(1, box.w / 2), Math.max(1, box.h / 2), 0, 0, Math.PI * 2);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    } else if (item.type === "line" || item.type === "arrow") {
+      const x1 = ox + item.x1 * ir.width;
+      const y1 = oy + item.y1 * ir.height;
+      const x2 = ox + item.x2 * ir.width;
+      const y2 = oy + item.y2 * ir.height;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (item.type === "arrow") {
+        const angle = Math.atan2(y2 - y1, x2 - x1);
+        const head = Math.max(10, width * 4);
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(angle - Math.PI / 7), y2 - head * Math.sin(angle - Math.PI / 7));
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - head * Math.cos(angle + Math.PI / 7), y2 - head * Math.sin(angle + Math.PI / 7));
+        ctx.stroke();
+      }
+    } else if (item.type === "pen") {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      const pts = item.points.map((point) => ({
+        x: ox + point.x * ir.width,
+        y: oy + point.y * ir.height,
+      }));
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(pts[0].x, pts[0].y, Math.max(1, width / 2), 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length - 1; i += 1) {
+          const midX = (pts[i].x + pts[i + 1].x) / 2;
+          const midY = (pts[i].y + pts[i + 1].y) / 2;
+          ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last.x, last.y);
+        ctx.stroke();
+      }
+    } else if (item.type === "text") {
+      const size = Math.max(10, (item.size || 0.03) * ir.height);
+      const textX = ox + item.x * ir.width;
+      const textY = oy + item.y * ir.height;
+      ctx.font = `600 ${size}px -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif`;
+      ctx.textBaseline = "top";
+      const weightPct = item.weightPct ?? 30;
+      if (weightPct > 0.5) {
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = (weightPct / 100) * size * 0.14;
+        ctx.strokeText(item.text || "", textX, textY);
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(item.text || "", textX, textY);
+    }
+    ctx.globalAlpha = 1;
+    if (!isDraft && state.selectedAnnotationId === item.id) {
+      const handles = annotationHandles(item, ir, ox, oy);
+      const box = handles.box;
+      ctx.save();
+      ctx.strokeStyle = "#0a84ff";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.strokeRect(box.x - 3, box.y - 3, box.w + 6, box.h + 6);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#ffffff";
+      Object.values(handles.points).forEach((point) => {
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+  };
+
+  currentAnnotations().forEach((item) => drawItem(item));
+  if (state.annotationDraft) drawItem(state.annotationDraft, true);
+}
+
+function annotationPoint(event) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  if (!img) return null;
+  const ir = img.getBoundingClientRect();
+  if (!ir.width || !ir.height) return null;
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - ir.left) / ir.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - ir.top) / ir.height)),
+    rect: ir,
+  };
+}
+
+function annotationHitTest(event) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  const stage = overlay?.querySelector(".image-preview-stage");
+  if (!img || !stage) return null;
+  const ir = img.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  const x = event.clientX - sr.left;
+  const y = event.clientY - sr.top;
+  const ox = ir.left - sr.left;
+  const oy = ir.top - sr.top;
+  const list = currentAnnotations();
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (item.type === "erase") continue;
+    const box = annotationBounds(item, ir, ox, oy);
+    const pad = 8;
+    if (x < box.x - pad || x > box.x + box.w + pad || y < box.y - pad || y > box.y + box.h + pad) {
+      continue;
+    }
+    if (item.type === "line" || item.type === "arrow") {
+      const x1 = ox + item.x1 * ir.width;
+      const y1 = oy + item.y1 * ir.height;
+      const x2 = ox + item.x2 * ir.width;
+      const y2 = oy + item.y2 * ir.height;
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / len));
+      const dist = Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+      if (dist > Math.max(10, (item.lineWidth || 3))) continue;
+    }
+    if (item.type === "ellipse") {
+      const cx = box.x + box.w / 2;
+      const cy = box.y + box.h / 2;
+      const nx = (x - cx) / Math.max(1, box.w / 2);
+      const ny = (y - cy) / Math.max(1, box.h / 2);
+      if (nx * nx + ny * ny > 1.12) continue;
+    }
+    if (item.type === "pen") {
+      // 画笔按线段距离判断，避免大范围空白也命中
+      const px = (x - ox) / ir.width;
+      const py = (y - oy) / ir.height;
+      const near = item.points.some((point, index) => {
+        if (index === 0) return Math.hypot(point.x - px, point.y - py) < 0.02;
+        const prev = item.points[index - 1];
+        const ax = prev.x, ay = prev.y, bx = point.x, by = point.y;
+        const dx = bx - ax, dy = by - ay;
+        const len = dx * dx + dy * dy || 1;
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len));
+        const cx2 = ax + t * dx, cy2 = ay + t * dy;
+        return Math.hypot(px - cx2, py - cy2) < 0.02;
+      });
+      if (!near) continue;
+    }
+    return item;
+  }
+  return null;
+}
+
+function setAnnotationTool(tool) {
+  state.annotationTool = state.annotationTool === tool ? null : tool;
+  state.selectedAnnotationId = null;
+  if (state.annotationTool) state.annotationVisible = true;
+  updateAnnotationBar();
+  redrawAnnotations();
+}
+
+function updateAnnotationBar() {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (!overlay) return;
+  const bar = overlay.querySelector(".image-annotate-bar");
+  const canvas = overlay.querySelector(".image-annotate-canvas");
+  if (!bar || !canvas) return;
+  bar.querySelectorAll("[data-annotate-tool]").forEach((button) => {
+    const tool = button.dataset.annotateTool;
+    if (tool === "toggle") {
+      button.textContent = state.annotationVisible ? "隐藏标注" : "显示标注";
+      button.classList.toggle("is-active", state.annotationVisible);
+    } else {
+      button.classList.toggle("is-active", state.annotationTool === tool);
+    }
+  });
+  const interactive = state.annotationVisible || Boolean(state.annotationTool);
+  canvas.classList.toggle("is-drawing", Boolean(state.annotationTool) && state.annotationTool !== "select");
+  canvas.style.pointerEvents = interactive ? "auto" : "none";
+  canvas.style.cursor = state.annotationTool && state.annotationTool !== "select" ? "crosshair" : "default";
+  const shapeTools = ["rect", "ellipse", "line", "arrow"];
+  bar.querySelector(".annotate-shapes-trigger")?.classList.toggle("is-active", shapeTools.includes(state.annotationTool));
+
+  // 橡皮擦：选项面板 + 光标圆点
+  const eraserOptions = overlay.querySelector(".eraser-options");
+  if (eraserOptions) eraserOptions.hidden = state.annotationTool !== "eraser";
+  const eraserCursor = overlay.querySelector(".eraser-cursor");
+  if (eraserCursor) {
+    const brushSize = state.eraserSize || 24;
+    eraserCursor.style.width = `${brushSize}px`;
+    eraserCursor.style.height = `${brushSize}px`;
+    eraserCursor.style.borderWidth = "1.5px";
+    eraserCursor.style.opacity = String(Math.max(0.2, state.eraserOpacity ?? 1));
+    if (state.annotationTool !== "eraser") eraserCursor.hidden = true;
+  }
+  canvas.classList.toggle("is-color-picking", state.colorPickMode);
+}
+
+let annotationMenuOutsideHandler = null;
+
+function closeAnnotationMenu() {
+  const menu = document.querySelector("#annotationMenu");
+  if (menu) menu.remove();
+  if (annotationMenuOutsideHandler) {
+    document.removeEventListener("click", annotationMenuOutsideHandler, true);
+    annotationMenuOutsideHandler = null;
+  }
+}
+
+function annotationHandleAt(event) {
+  if (!state.selectedAnnotationId) return null;
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  const stage = overlay?.querySelector(".image-preview-stage");
+  if (!img || !stage) return null;
+  const item = currentAnnotations().find((entry) => entry.id === state.selectedAnnotationId);
+  if (!item) return null;
+  const ir = img.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  const handles = annotationHandles(item, ir, ir.left - sr.left, ir.top - sr.top);
+  const x = event.clientX - sr.left;
+  const y = event.clientY - sr.top;
+  for (const [key, point] of Object.entries(handles.points)) {
+    if (Math.hypot(point.x - x, point.y - y) <= 11) return key;
+  }
+  return null;
+}
+
+function beginAnnotationResize(item, handle, event) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  const stage = overlay?.querySelector(".image-preview-stage");
+  const point = annotationPoint(event);
+  if (!img || !stage || !point) return;
+  const ir = img.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  const boxPx = annotationBounds(item, ir, ir.left - sr.left, ir.top - sr.top);
+  state.annotationResize = {
+    id: item.id,
+    handle,
+    box: {
+      x: (boxPx.x - (ir.left - sr.left)) / ir.width,
+      y: (boxPx.y - (ir.top - sr.top)) / ir.height,
+      w: boxPx.w / ir.width,
+      h: boxPx.h / ir.height,
+    },
+    origin: JSON.parse(JSON.stringify(item)),
+    startX: point.x,
+    startY: point.y,
+  };
+}
+
+function applyAnnotationResize(event) {
+  const resize = state.annotationResize;
+  if (!resize) return false;
+  const point = annotationPoint(event);
+  if (!point) return false;
+  const dx = point.x - resize.startX;
+  const dy = point.y - resize.startY;
+  let { x, y, w, h } = resize.box;
+  const min = 0.006;
+  if (resize.handle === "ne") {
+    const factor = Math.max(min / w, (w + dx) / w);
+    const nextW = w * factor;
+    const nextH = h * factor;
+    x = resize.box.x;
+    y = resize.box.y + h - nextH;
+    w = nextW;
+    h = nextH;
+  } else {
+    if (resize.handle.includes("e")) w = Math.max(min, w + dx);
+    if (resize.handle.includes("w")) {
+      const next = Math.max(min, w - dx);
+      x += w - next;
+      w = next;
+    }
+    if (resize.handle.includes("s")) h = Math.max(min, h + dy);
+    if (resize.handle.includes("n")) {
+      const next = Math.max(min, h - dy);
+      y += h - next;
+      h = next;
+    }
+  }
+  const item = currentAnnotations().find((entry) => entry.id === resize.id);
+  if (!item) return false;
+  const origin = resize.origin;
+  const clamp = (value) => Math.min(1, Math.max(0, value));
+  if (item.type === "rect" || item.type === "ellipse") {
+    item.x = x;
+    item.y = y;
+    item.w = w;
+    item.h = h;
+  } else if (item.type === "line" || item.type === "arrow") {
+    const sx = w / (resize.box.w || 1);
+    const sy = h / (resize.box.h || 1);
+    const origin2 = resize.origin;
+    const mapX = (value) => clamp(x + (value - resize.box.x) * sx);
+    const mapY = (value) => clamp(y + (value - resize.box.y) * sy);
+    item.x1 = mapX(origin2.x1);
+    item.y1 = mapY(origin2.y1);
+    item.x2 = mapX(origin2.x2);
+    item.y2 = mapY(origin2.y2);
+  } else if (item.type === "pen") {
+    const sx = w / (resize.box.w || 1);
+    const sy = h / (resize.box.h || 1);
+    item.points = origin.points.map((pt) => ({
+      x: clamp(x + (pt.x - resize.box.x) * sx),
+      y: clamp(y + (pt.y - resize.box.y) * sy),
+    }));
+  } else {
+    const sx = w / (resize.box.w || 1);
+    const sy = h / (resize.box.h || 1);
+    const factor = Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy;
+    item.size = Math.max(0.004, origin.size * factor);
+    item.x = x;
+    item.y = y;
+  }
+  redrawAnnotations();
+  return true;
+}
+
+function hsvToRgb(h, s, v) {
+  const hue = ((h % 360) + 360) % 360;
+  const c = v * s;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = v - c;
+  let r = 0, g = 0, b = 0;
+  if (hue < 60) [r, g, b] = [c, x, 0];
+  else if (hue < 120) [r, g, b] = [x, c, 0];
+  else if (hue < 180) [r, g, b] = [0, c, x];
+  else if (hue < 240) [r, g, b] = [0, x, c];
+  else if (hue < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+function rgbToHex(r, g, b) {
+  return `#${[r, g, b].map((value) => Math.max(0, Math.min(255, value)).toString(16).padStart(2, "0")).join("")}`;
+}
+
+function hexToRgb(hex) {
+  const value = String(hex || "").replace("#", "").trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(value)) return null;
+  return [parseInt(value.slice(0, 2), 16), parseInt(value.slice(2, 4), 16), parseInt(value.slice(4, 6), 16)];
+}
+
+function drawColorWheel(canvas) {
+  const size = canvas.width;
+  const ctx = canvas.getContext("2d");
+  const radius = size / 2;
+  const image = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = x - radius + 0.5;
+      const dy = y - radius + 0.5;
+      const distance = Math.hypot(dx, dy);
+      const offset = (y * size + x) * 4;
+      if (distance > radius) {
+        image.data[offset + 3] = 0;
+        continue;
+      }
+      const hue = (Math.atan2(dy, dx) * 180) / Math.PI;
+      const sat = Math.min(1, distance / radius);
+      const [r, g, b] = hsvToRgb(hue, sat, 1);
+      image.data[offset] = r;
+      image.data[offset + 1] = g;
+      image.data[offset + 2] = b;
+      image.data[offset + 3] = 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function pickWheelColor(canvas, clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const radius = rect.width / 2;
+  const dx = clientX - rect.left - radius;
+  const dy = clientY - rect.top - radius;
+  if (Math.hypot(dx, dy) > radius) return null;
+  const hue = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const sat = Math.min(1, Math.hypot(dx, dy) / radius);
+  const [r, g, b] = hsvToRgb(hue, sat, 1);
+  return rgbToHex(r, g, b);
+}
+
+function sampleImagePixel(clientX, clientY) {
+  const img = document.querySelector("#imagePreviewOverlay .image-preview-img");
+  if (!img) return null;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const nx = (clientX - rect.left) / rect.width;
+  const ny = (clientY - rect.top) / rect.height;
+  if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth || Math.round(rect.width);
+  canvas.height = img.naturalHeight || Math.round(rect.height);
+  const ctx = canvas.getContext("2d");
+  try {
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const px = Math.min(canvas.width - 1, Math.round(nx * canvas.width));
+    const py = Math.min(canvas.height - 1, Math.round(ny * canvas.height));
+    const data = ctx.getImageData(px, py, 1, 1).data;
+    return rgbToHex(data[0], data[1], data[2]);
+  } catch (error) {
+    // 跨域图片会污染画布，取色失败
+    return null;
+  }
+}
+
+function openAnnotationMenu(item, event) {
+  closeAnnotationMenu();
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (!overlay) return;
+  const img = overlay.querySelector(".image-preview-img");
+  const imageHeight = img?.getBoundingClientRect().height || 1;
+  const isText = item.type === "text";
+  const sizeValue = isText
+    ? Math.round((item.size || 0.03) * imageHeight)
+    : Math.round(item.lineWidth || 3);
+  const minSize = isText ? 10 : 1;
+  const maxSize = isText ? 96 : 24;
+  const sizeLabel = isText ? "字号" : "粗细";
+
+  const menu = document.createElement("div");
+  menu.id = "annotationMenu";
+  menu.className = "annotation-menu";
+  const weightValue = Math.round(item.weightPct ?? 30);
+  menu.innerHTML = `
+    <button type="button" class="annotation-menu-delete" data-annotation-act="delete">删除标注</button>
+    <div class="annotation-menu-label">颜色</div>
+    <div class="annotation-menu-row">
+      ${ANNOTATE_COLORS.map((color) => `<button type="button" class="annotation-swatch${item.color === color ? " is-active" : ""}" style="background:${color}" data-annotation-color="${color}" aria-label="颜色 ${color}"></button>`).join("")}
+      <button type="button" class="annotation-swatch annotation-swatch-wheel" data-color-wheel aria-label="自定义颜色"></button>
+    </div>
+    <div class="annotation-menu-label">${sizeLabel} <span class="annotation-size-value">${sizeValue}px</span></div>
+    <input class="annotation-slider" data-slider="size" type="range" min="${minSize}" max="${maxSize}" step="1" value="${Math.min(maxSize, Math.max(minSize, sizeValue))}" />
+    ${
+      isText
+        ? `<div class="annotation-menu-label">字重 <span class="annotation-weight-value">${weightValue}</span></div>
+           <input class="annotation-slider" data-slider="weight" type="range" min="0" max="100" step="1" value="${weightValue}" />`
+        : ""
+    }
+  `;
+  menu.style.left = `${Math.min(event.clientX, window.innerWidth - 230)}px`;
+  menu.style.top = `${Math.min(event.clientY, window.innerHeight - 190)}px`;
+  overlay.appendChild(menu);
+
+  const applyColor = (hex) => {
+    item.color = hex;
+    state.annotateStyle.color = hex;
+    menu.querySelectorAll(".annotation-swatch[data-annotation-color]").forEach((swatch) => {
+      swatch.classList.toggle("is-active", swatch.dataset.annotationColor === hex);
+    });
+    const hexInput = menu.querySelector(".annotation-hex-input");
+    if (hexInput) hexInput.value = hex.replace("#", "");
+    redrawAnnotations();
+  };
+  let colorPopover = null;
+  menu.querySelector("[data-color-wheel]")?.addEventListener("click", (wheelEvent) => {
+    wheelEvent.preventDefault();
+    wheelEvent.stopPropagation();
+    if (colorPopover) {
+      colorPopover.remove();
+      colorPopover = null;
+      return;
+    }
+    colorPopover = document.createElement("div");
+    colorPopover.className = "annotation-color-popover";
+    colorPopover.innerHTML = `
+      <canvas class="annotation-color-wheel" width="150" height="150"></canvas>
+      <div class="annotation-color-hex"><span>#</span><input class="annotation-hex-input" maxlength="6" value="${(item.color || "#ff3b30").replace("#", "")}" /></div>
+      <button type="button" class="annotation-eyedropper">取色笔：点图片取色</button>
+    `;
+    menu.appendChild(colorPopover);
+    const wheelCanvas = colorPopover.querySelector(".annotation-color-wheel");
+    drawColorWheel(wheelCanvas);
+    let wheelDragging = false;
+    const pick = (pointerEvent) => {
+      const hex = pickWheelColor(wheelCanvas, pointerEvent.clientX, pointerEvent.clientY);
+      if (hex) applyColor(hex);
+    };
+    wheelCanvas.addEventListener("pointerdown", (pointerEvent) => {
+      wheelDragging = true;
+      pointerEvent.preventDefault();
+      pointerEvent.stopPropagation();
+      wheelCanvas.setPointerCapture?.(pointerEvent.pointerId);
+      pick(pointerEvent);
+    });
+    wheelCanvas.addEventListener("pointermove", (pointerEvent) => {
+      if (wheelDragging) pick(pointerEvent);
+    });
+    wheelCanvas.addEventListener("pointerup", () => { wheelDragging = false; });
+    const hexInput = colorPopover.querySelector(".annotation-hex-input");
+    hexInput?.addEventListener("click", (inputEvent) => inputEvent.stopPropagation());
+    hexInput?.addEventListener("change", () => {
+      const rgb = hexToRgb(hexInput.value);
+      if (rgb) applyColor(rgbToHex(rgb[0], rgb[1], rgb[2]));
+      else hexInput.value = (item.color || "").replace("#", "");
+    });
+    colorPopover.querySelector(".annotation-eyedropper")?.addEventListener("click", (pickEvent) => {
+      pickEvent.preventDefault();
+      pickEvent.stopPropagation();
+      state.colorPickMode = true;
+      state.colorPickApply = applyColor;
+      closeAnnotationMenu();
+      updateAnnotationBar();
+      setMessage("取色笔已开启：点击图片读取颜色", "success");
+    });
+  });
+
+  const sizeSlider = menu.querySelector('[data-slider="size"]');
+  const sizeText = menu.querySelector(".annotation-size-value");
+  sizeSlider?.addEventListener("input", (inputEvent) => {
+    inputEvent.stopPropagation();
+    const value = Number(sizeSlider.value) || minSize;
+    if (sizeText) sizeText.textContent = `${value}px`;
+    if (isText) {
+      item.size = value / imageHeight;
+      state.annotateStyle.textSizePx = value;
+    } else {
+      item.lineWidth = value;
+      state.annotateStyle.lineWidth = value;
+    }
+    redrawAnnotations();
+  });
+  sizeSlider?.addEventListener("click", (clickEvent) => clickEvent.stopPropagation());
+
+  const weightSlider = menu.querySelector('[data-slider="weight"]');
+  const weightText = menu.querySelector(".annotation-weight-value");
+  weightSlider?.addEventListener("input", (inputEvent) => {
+    inputEvent.stopPropagation();
+    const value = Math.max(0, Math.min(100, Number(weightSlider.value) || 0));
+    if (weightText) weightText.textContent = `${value}`;
+    item.weightPct = value;
+    state.annotateStyle.textWeightPct = value;
+    redrawAnnotations();
+  });
+  weightSlider?.addEventListener("click", (clickEvent) => clickEvent.stopPropagation());
+
+  menu.addEventListener("click", (menuEvent) => {
+    const target = menuEvent.target.closest("[data-annotation-act], [data-annotation-color]");
+    if (!target) return;
+    menuEvent.preventDefault();
+    menuEvent.stopPropagation();
+    if (target.dataset.annotationAct === "delete") {
+      const list = currentAnnotations();
+      const index = list.findIndex((entry) => entry.id === item.id);
+      if (index >= 0) list.splice(index, 1);
+      state.selectedAnnotationId = null;
+      closeAnnotationMenu();
+      redrawAnnotations();
+      return;
+    }
+    if (target.dataset.annotationColor) {
+      item.color = target.dataset.annotationColor;
+      state.annotateStyle.color = item.color;
+      menu.querySelectorAll(".annotation-swatch").forEach((swatch) => {
+        swatch.classList.toggle("is-active", swatch.dataset.annotationColor === item.color);
+      });
+      redrawAnnotations();
+    }
+  });
+  window.setTimeout(() => {
+    annotationMenuOutsideHandler = (outsideEvent) => {
+      const menuEl = document.querySelector("#annotationMenu");
+      if (!menuEl) return;
+      if (menuEl.contains(outsideEvent.target)) return;
+      closeAnnotationMenu();
+    };
+    document.addEventListener("click", annotationMenuOutsideHandler, true);
+  }, 0);
+}
+
+function handleAnnotationTool(tool) {
+  switch (tool) {
+    case "select":
+      setAnnotationTool("select");
+      break;
+    case "rect":
+    case "ellipse":
+    case "line":
+    case "arrow":
+    case "pen":
+    case "text":
+    case "eraser":
+      setAnnotationTool(tool);
+      break;
+    case "undo": {
+      const list = currentAnnotations();
+      list.pop();
+      state.selectedAnnotationId = null;
+      redrawAnnotations();
+      break;
+    }
+    case "clear": {
+      state.imageAnnotations[annotationStoreKey()] = [];
+      state.selectedAnnotationId = null;
+      redrawAnnotations();
+      break;
+    }
+    case "toggle":
+      state.annotationVisible = !state.annotationVisible;
+      state.annotationTool = state.annotationVisible ? "select" : null;
+      state.selectedAnnotationId = null;
+      closeAnnotationMenu();
+      updateAnnotationBar();
+      redrawAnnotations();
+      break;
+    default:
+      break;
+  }
+}
+
+function positionPreviewStartButton() {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (!overlay || overlay.classList.contains("is-split")) return;
+  const button = overlay.querySelector(".image-preview-start");
+  const img = overlay.querySelector(".image-preview-img");
+  if (!button || !img) return;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width) return;
+  const buttonWidth = 40;
+  let left = rect.right + 10;
+  if (left + buttonWidth > window.innerWidth - 8) {
+    left = window.innerWidth - buttonWidth - 8;
+  }
+  button.style.left = `${Math.round(left)}px`;
+  button.style.top = `${Math.round(rect.top + rect.height / 2)}px`;
+  button.style.right = "auto";
+}
+
+function toggleImagePreviewSplit(show) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const form = document.querySelector("#imageMaterialForm");
+  if (!overlay || !form) return;
+  const side = overlay.querySelector(".image-preview-side");
+  if (show) {
+    if (!imagePreviewFormHome || !imagePreviewFormHome.parent) {
+      imagePreviewFormHome = { parent: form.parentElement, next: form.nextElementSibling };
+    }
+    side.hidden = false;
+    side.appendChild(form);
+    overlay.classList.add("is-split");
+    window.requestAnimationFrame(redrawAnnotations);
+    const startButton = overlay.querySelector(".image-preview-start");
+    if (startButton) {
+      startButton.setAttribute("aria-pressed", "true");
+      startButton.classList.add("is-hidden");
+    }
+    // 分屏后默认选中当前正在看的那张，否则“保存选中图片”是禁用的
+    if (state.imagePreviewKey) {
+      state.selectedImageKeys = new Set([state.imagePreviewKey]);
+      renderImagePicker();
+    }
+    return;
+  }
+  overlay.classList.remove("is-split");
+  if (side) side.hidden = true;
+  if (imagePreviewFormHome?.parent) {
+    imagePreviewFormHome.parent.insertBefore(form, imagePreviewFormHome.next || null);
+  }
+  const startButton = overlay.querySelector(".image-preview-start");
+  if (startButton) {
+    startButton.setAttribute("aria-pressed", "false");
+    startButton.classList.remove("is-hidden");
+  }
+  window.requestAnimationFrame(positionPreviewStartButton);
+  window.requestAnimationFrame(redrawAnnotations);
+}
+
+function positionImageResetButton() {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const button = overlay?.querySelector(".image-preview-reset");
+  const img = overlay?.querySelector(".image-preview-img");
+  if (!button || !img) return;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width) return;
+  const zoomed =
+    Math.abs((state.imageZoomScale || 1) - 1) > 0.01 ||
+    Math.abs(state.imagePanX || 0) > 1 ||
+    Math.abs(state.imagePanY || 0) > 1;
+  button.classList.toggle("is-visible", zoomed);
+  if (!zoomed) return;
+  const halfWidth = button.offsetWidth / 2 || 34;
+  let left = rect.left + rect.width / 2;
+  left = Math.min(Math.max(left, halfWidth + 12), window.innerWidth - halfWidth - 12);
+  let top = rect.bottom + 12;
+  // 贴到视口底部时抬高一些，避开底部的百分比计数
+  if (top > window.innerHeight - 112) top = window.innerHeight - 112;
+  button.style.left = `${Math.round(left)}px`;
+  button.style.top = `${Math.round(top)}px`;
+}
+
+function applyImageZoom(scale, panX = null, panY = null) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (!overlay) return;
+  const img = overlay.querySelector(".image-preview-img");
+  const label = overlay.querySelector(".image-preview-zoom");
+  const next = Math.min(4, Math.max(0.4, Number(scale) || 1));
+  const width = img?.offsetWidth || 0;
+  const height = img?.offsetHeight || 0;
+  const maxX = Math.max(0, (next - 1) * (width / 2) + 40);
+  const maxY = Math.max(0, (next - 1) * (height / 2) + 40);
+  let x = panX === null ? (state.imagePanX || 0) : Number(panX) || 0;
+  let y = panY === null ? (state.imagePanY || 0) : Number(panY) || 0;
+  x = Math.max(-maxX, Math.min(maxX, x));
+  y = Math.max(-maxY, Math.min(maxY, y));
+  state.imageZoomScale = next;
+  state.imagePanX = x;
+  state.imagePanY = y;
+  if (img) img.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(${next})`;
+  if (label) {
+    label.textContent = `${Math.round(next * 100)}%`;
+    label.classList.toggle(
+      "is-visible",
+      Math.abs(next - 1) > 0.01 || Math.abs(x) > 1 || Math.abs(y) > 1
+    );
+  }
+  positionImageResetButton();
+  redrawAnnotations();
+}
+
+function applyZoomAtPoint(clientX, clientY, targetScale) {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  const s0 = state.imageZoomScale || 1;
+  const s1 = Math.min(4, Math.max(0.4, Number(targetScale) || s0));
+  if (Math.abs(s1 - s0) < 0.0001) return;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const qx = (clientX - cx) / s0;
+  const qy = (clientY - cy) / s0;
+  applyImageZoom(
+    s1,
+    (state.imagePanX || 0) + qx * (s0 - s1),
+    (state.imagePanY || 0) + qy * (s0 - s1)
+  );
+}
+
+function resetImageZoom() {
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  const img = overlay?.querySelector(".image-preview-img");
+  if (img) img.style.transformOrigin = "50% 50%";
+  applyImageZoom(1, 0, 0);
 }
 
 function ensureImagePreviewOverlay() {
@@ -2325,39 +4407,644 @@ function ensureImagePreviewOverlay() {
   overlay.id = "imagePreviewOverlay";
   overlay.className = "image-preview-overlay";
   overlay.innerHTML = `
+    <div class="image-preview-stage">
+      <img class="image-preview-img" alt="" />
+      <canvas class="image-annotate-canvas"></canvas>
+      <div class="image-annotate-bar">
+        <button type="button" data-annotate-tool="select" title="选择/移动标注">↖</button>
+        <div class="annotate-shapes">
+          <button type="button" class="annotate-shapes-trigger" title="形状：框选/圆形/直线/箭头">▢▾</button>
+          <div class="annotate-shapes-menu" hidden>
+            <button type="button" data-shape="rect">框选</button>
+            <button type="button" data-shape="ellipse">圆形</button>
+            <button type="button" data-shape="line">直线</button>
+            <button type="button" data-shape="arrow">箭头</button>
+          </div>
+        </div>
+        <button type="button" data-annotate-tool="pen" title="画笔标注">✎</button>
+        <button type="button" data-annotate-tool="eraser" title="橡皮擦：点/划过标注即删除">⌫</button>
+        <button type="button" data-annotate-tool="text" title="文字标注">T</button>
+        <button type="button" data-annotate-tool="undo" title="撤销上一笔">↶</button>
+        <button type="button" data-annotate-tool="clear" title="清除全部标注">🗑</button>
+        <button type="button" class="image-annotate-toggle" data-annotate-tool="toggle" title="显示/隐藏标注">显示标注</button>
+        <div class="eraser-options" hidden>
+          <label>大小 <input type="range" data-eraser="size" min="4" max="80" step="1" value="24" /></label>
+          <label>透明度 <input type="range" data-eraser="opacity" min="10" max="100" step="5" value="100" /></label>
+        </div>
+      </div>
+      <button class="image-preview-nav is-prev" type="button" aria-label="上一张">‹</button>
+      <button class="image-preview-nav is-next" type="button" aria-label="下一张">›</button>
+      <div class="image-preview-counter" aria-live="polite"></div>
+      <div class="image-preview-zoom" aria-live="polite"></div>
+    </div>
+    <div class="image-preview-side" hidden>
+      <div class="image-preview-side-head">
+        <span>拆图选项</span>
+        <span class="image-preview-side-actions">
+          <button class="image-preview-side-save" type="button">保存</button>
+          <button class="image-preview-side-collapse" type="button">收起</button>
+        </span>
+      </div>
+    </div>
+    <button class="image-preview-start" type="button" title="在右侧展开拆图选项" aria-pressed="false">开始</button>
+    <button class="image-preview-reset" type="button" title="还原图片大小">还原</button>
     <button class="image-preview-close" type="button" aria-label="关闭图片预览">×</button>
-    <img class="image-preview-img" alt="" />
+    <div class="eraser-cursor" hidden></div>
   `;
   document.body.appendChild(overlay);
+  const previewImg = overlay.querySelector(".image-preview-img");
+  if (previewImg) {
+    previewImg.title = "长按左键向右滑放大、向左滑缩小｜放大后滚轮上下滑动｜点左下角百分比复位";
+  }
+  previewImg?.addEventListener("load", positionPreviewStartButton);
+  previewImg?.addEventListener("load", positionImageResetButton);
+  window.addEventListener("resize", positionPreviewStartButton);
+  window.addEventListener("resize", positionImageResetButton);
+  window.addEventListener("resize", redrawAnnotations);
+
+  // 标注画布：选择/移动、框选、画笔、文字、右键菜单
+  const annotateCanvas = overlay.querySelector(".image-annotate-canvas");
+  const styleOf = () => ({ ...state.annotateStyle });
+  annotateCanvas?.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    if (!state.annotationVisible && !state.colorPickMode) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (state.colorPickMode) {
+      const hex = sampleImagePixel(event.clientX, event.clientY);
+      state.colorPickMode = false;
+      if (hex && typeof state.colorPickApply === "function") {
+        state.colorPickApply(hex);
+        setMessage(`已取色：${hex}`, "success");
+      } else {
+        setMessage("取色失败：这张图不允许读取像素（跨域），可以手动输入色号。", "error");
+      }
+      state.colorPickApply = null;
+      updateAnnotationBar();
+      return;
+    }
+
+    const activeTool = state.annotationTool || "select";
+    if (activeTool === "eraser") {
+      const point = annotationPoint(event);
+      if (!point) return;
+      state.annotationErasing = true;
+      state.annotationDraft = {
+        id: newAnnotationId(),
+        type: "erase",
+        points: [{ x: point.x, y: point.y }],
+        sizeN: state.eraserSize / (point.rect.width || 1),
+        opacity: state.eraserOpacity,
+      };
+      redrawAnnotations();
+      return;
+    }
+
+    closeAnnotationMenu();
+    const tool = activeTool;
+
+    if (tool === "select") {
+      const handle = annotationHandleAt(event);
+      if (handle) {
+        const item = currentAnnotations().find((entry) => entry.id === state.selectedAnnotationId);
+        if (item) {
+          beginAnnotationResize(item, handle, event);
+          annotateCanvas.style.cursor = "nwse-resize";
+          return;
+        }
+      }
+      const hit = annotationHitTest(event);
+      if (hit) {
+        state.selectedAnnotationId = hit.id;
+        const point = annotationPoint(event);
+        state.annotationMove = {
+          id: hit.id,
+          startX: point.x,
+          startY: point.y,
+          origin: JSON.parse(JSON.stringify(hit)),
+        };
+        annotateCanvas.style.cursor = "grabbing";
+        redrawAnnotations();
+      } else {
+        state.selectedAnnotationId = null;
+        redrawAnnotations();
+        // 空白处按下时，把缩放手势转交给图片（标注显示时也能缩放）
+        previewImg.dispatchEvent(new MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+          clientX: event.clientX,
+          clientY: event.clientY,
+          button: 0,
+        }));
+      }
+      return;
+    }
+
+    const point = annotationPoint(event);
+    if (!point) return;
+    if (tool === "text") {
+      const text = window.prompt("输入标注文字");
+      if (text && text.trim()) {
+        const ir = point.rect;
+        const item = {
+          id: newAnnotationId(),
+          type: "text",
+          x: point.x,
+          y: point.y,
+          text: text.trim(),
+          size: (state.annotateStyle.textSizePx || 24) / (ir.height || 1),
+          weightPct: state.annotateStyle.textWeightPct ?? 30,
+          color: state.annotateStyle.color,
+          lineWidth: state.annotateStyle.lineWidth,
+        };
+        currentAnnotations().push(item);
+        state.selectedAnnotationId = item.id;
+        setAnnotationTool("select");
+        redrawAnnotations();
+      }
+      return;
+    }
+    state.annotationDraft = (() => {
+      if (tool === "line" || tool === "arrow") {
+        return {
+          id: newAnnotationId(), type: tool,
+          startX: point.x, startY: point.y,
+          x1: point.x, y1: point.y, x2: point.x, y2: point.y,
+          ...styleOf(),
+        };
+      }
+      if (tool === "ellipse") {
+        return {
+          id: newAnnotationId(), type: "ellipse",
+          startX: point.x, startY: point.y,
+          x: point.x, y: point.y, w: 0, h: 0,
+          ...styleOf(),
+        };
+      }
+      if (tool === "rect") {
+        return {
+          id: newAnnotationId(), type: "rect",
+          startX: point.x, startY: point.y,
+          x: point.x, y: point.y, w: 0, h: 0,
+          ...styleOf(),
+        };
+      }
+      return { id: newAnnotationId(), type: "pen", points: [{ x: point.x, y: point.y }], ...styleOf() };
+    })();
+    redrawAnnotations();
+  });  annotateCanvas?.addEventListener("contextmenu", (event) => {
+    if (!state.annotationVisible) return;
+    const hit = annotationHitTest(event);
+    if (!hit) return;
+    event.preventDefault();
+    event.stopPropagation();
+    state.selectedAnnotationId = hit.id;
+    redrawAnnotations();
+    openAnnotationMenu(hit, event);
+  });
+  annotateCanvas?.addEventListener("wheel", (event) => {
+    if (!state.annotationVisible) return;
+    if ((state.imageZoomScale || 1) <= 1.001) return;
+    event.preventDefault();
+    previewImg.dispatchEvent(new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+      shiftKey: event.shiftKey,
+    }));
+  }, { passive: false });
+
+  // 橡皮擦光标圆点 + 大小/透明度滑块
+  const eraserCursorEl = overlay.querySelector(".eraser-cursor");
+  overlay.addEventListener("mousemove", (event) => {
+    if (!eraserCursorEl) return;
+    if (state.annotationTool !== "eraser" || !state.imagePreviewOpen) {
+      eraserCursorEl.hidden = true;
+      return;
+    }
+    eraserCursorEl.hidden = false;
+    eraserCursorEl.style.left = `${event.clientX}px`;
+    eraserCursorEl.style.top = `${event.clientY}px`;
+  });
+  overlay.addEventListener("mouseleave", () => {
+    if (eraserCursorEl) eraserCursorEl.hidden = true;
+  });
+  overlay.querySelectorAll("[data-eraser]").forEach((input) => {
+    input.addEventListener("input", () => {
+      if (input.dataset.eraser === "size") state.eraserSize = Number(input.value) || 24;
+      else state.eraserOpacity = (Number(input.value) || 100) / 100;
+      updateAnnotationBar();
+    });
+    input.addEventListener("click", (clickEvent) => clickEvent.stopPropagation());
+  });
+  document.addEventListener("mousemove", (event) => {
+    if (state.annotationErasing) {
+      const draft = state.annotationDraft;
+      if (draft && draft.type === "erase") {
+        const point = annotationPoint(event);
+        if (point) {
+          const last = draft.points[draft.points.length - 1];
+          if (!last || Math.hypot(point.x - last.x, point.y - last.y) > 0.0008) {
+            draft.points.push({ x: point.x, y: point.y });
+            redrawAnnotations();
+          }
+        }
+      }
+      return;
+    }
+    if (state.annotationResize) {
+      if (applyAnnotationResize(event)) return;
+    }
+    const moving = state.annotationMove;
+    if (moving) {
+      const point = annotationPoint(event);
+      if (!point) return;
+      const item = currentAnnotations().find((entry) => entry.id === moving.id);
+      if (!item) return;
+      const dx = point.x - moving.startX;
+      const dy = point.y - moving.startY;
+      if (item.type === "pen") {
+        item.points = moving.origin.points.map((p) => ({
+          x: Math.min(1, Math.max(0, p.x + dx)),
+          y: Math.min(1, Math.max(0, p.y + dy)),
+        }));
+      } else if (item.type === "line" || item.type === "arrow") {
+        const clamp = (value) => Math.min(1, Math.max(0, value));
+        item.x1 = clamp(moving.origin.x1 + dx);
+        item.y1 = clamp(moving.origin.y1 + dy);
+        item.x2 = clamp(moving.origin.x2 + dx);
+        item.y2 = clamp(moving.origin.y2 + dy);
+      } else {
+        item.x = Math.min(1, Math.max(0, moving.origin.x + dx));
+        item.y = Math.min(1, Math.max(0, moving.origin.y + dy));
+      }
+      redrawAnnotations();
+      return;
+    }
+    const draft = state.annotationDraft;
+    if (!draft) return;
+    const point = annotationPoint(event);
+    if (!point) return;
+    if (draft.type === "rect" || draft.type === "ellipse") {
+      draft.x = Math.min(draft.startX, point.x);
+      draft.y = Math.min(draft.startY, point.y);
+      draft.w = Math.abs(point.x - draft.startX);
+      draft.h = Math.abs(point.y - draft.startY);
+    } else if (draft.type === "line" || draft.type === "arrow") {
+      draft.x2 = point.x;
+      draft.y2 = point.y;
+    } else {
+      const last = draft.points[draft.points.length - 1];
+      if (!last || Math.hypot(point.x - last.x, point.y - last.y) > 0.0012) {
+        draft.points.push({ x: point.x, y: point.y });
+      }
+    }
+    redrawAnnotations();
+  });
+  document.addEventListener("mouseup", () => {
+    state.annotationErasing = false;
+    if (state.annotationResize) {
+      state.annotationResize = null;
+      updateAnnotationBar();
+      return;
+    }
+    if (state.annotationMove) {
+      state.annotationMove = null;
+      updateAnnotationBar();
+      return;
+    }
+    const draft = state.annotationDraft;
+    if (!draft) return;
+    state.annotationDraft = null;
+    let committed = null;
+    if (draft.type === "rect" || draft.type === "ellipse") {
+      if (draft.w > 0.003 && draft.h > 0.003) committed = draft;
+    } else if (draft.type === "line" || draft.type === "arrow") {
+      if (Math.hypot(draft.x2 - draft.x1, draft.y2 - draft.y1) > 0.01) committed = draft;
+    } else if (draft.type === "erase") {
+      if (draft.points.length >= 1) committed = draft;
+    } else if (draft.points.length > 1) {
+      committed = draft;
+    }
+    if (committed) {
+      delete committed.startX;
+      delete committed.startY;
+      currentAnnotations().push(committed);
+      if (committed.type === "erase") {
+        state.selectedAnnotationId = null;
+      } else {
+        // 画完自动切回选择工具，方便马上拖动位置
+        state.annotationTool = "select";
+        state.selectedAnnotationId = committed.id;
+      }
+      updateAnnotationBar();
+    }
+    redrawAnnotations();
+  });
+
+  // 长按左键：右滑放大、左滑缩小，以按下点为锚点
+  let zoomDrag = null;
+  const endZoomDrag = () => {
+    if (!zoomDrag) return;
+    zoomDrag = null;
+    previewImg?.classList.remove("is-zooming");
+  };
+  previewImg?.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    zoomDrag = {
+      startX: event.clientX,
+      startY: event.clientY,
+      startScale: state.imageZoomScale || 1,
+    };
+    previewImg.classList.add("is-zooming");
+  });
+  previewImg?.addEventListener("contextmenu", (event) => event.preventDefault());
+  document.addEventListener("mousemove", (event) => {
+    if (!zoomDrag) return;
+    const dx = event.clientX - zoomDrag.startX;
+    // 右滑（dx>0）放大，左滑缩小；指数手感，滑得越远变化越快
+    const target = zoomDrag.startScale * Math.exp(dx / 320);
+    applyZoomAtPoint(zoomDrag.startX, zoomDrag.startY, target);
+  });
+  document.addEventListener("mouseup", endZoomDrag);
+  window.addEventListener("blur", endZoomDrag);
+  previewImg?.addEventListener("wheel", (event) => {
+    if ((state.imageZoomScale || 1) <= 1.001) return;
+    event.preventDefault();
+    const step = event.deltaY;
+    if (event.shiftKey) {
+      applyImageZoom(state.imageZoomScale, (state.imagePanX || 0) - step, state.imagePanY || 0);
+    } else {
+      applyImageZoom(state.imageZoomScale, state.imagePanX || 0, (state.imagePanY || 0) - step);
+    }
+  }, { passive: false });
+
   overlay.addEventListener("click", (event) => {
+    const shapesTrigger = event.target.closest(".annotate-shapes-trigger");
+    if (shapesTrigger) {
+      event.preventDefault();
+      event.stopPropagation();
+      const menu = overlay.querySelector(".annotate-shapes-menu");
+      if (menu) menu.hidden = !menu.hidden;
+      return;
+    }
+    const shapeButton = event.target.closest("[data-shape]");
+    if (shapeButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      const menu = overlay.querySelector(".annotate-shapes-menu");
+      if (menu) menu.hidden = true;
+      setAnnotationTool(shapeButton.dataset.shape);
+      return;
+    }
+    const annotateButton = event.target.closest("[data-annotate-tool]");
+    if (annotateButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleAnnotationTool(annotateButton.dataset.annotateTool);
+      return;
+    }
+    if (event.target.closest(".image-preview-reset")) {
+      resetImageZoom();
+      return;
+    }
+    if (event.target.closest(".image-preview-zoom")) {
+      resetImageZoom();
+      return;
+    }
+    if (event.target.closest(".image-preview-start")) {
+      toggleImagePreviewSplit(true);
+      return;
+    }
+    if (event.target.closest(".image-preview-side-collapse")) {
+      toggleImagePreviewSplit(false);
+      return;
+    }
+    if (event.target.closest(".image-preview-side-save")) {
+      const form = document.querySelector("#imageMaterialForm");
+      if (form) form.requestSubmit();
+      return;
+    }
+    if (event.target.closest(".image-preview-nav.is-prev")) {
+      stepImagePreview(-1);
+      return;
+    }
+    if (event.target.closest(".image-preview-nav.is-next")) {
+      stepImagePreview(1);
+      return;
+    }
     if (event.target === overlay || event.target.closest(".image-preview-close")) {
       closeImagePreview();
     }
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.imagePreviewOpen) {
+    if (!state.imagePreviewOpen) return;
+    if (event.key === "Escape") {
+      closeAnnotationMenu();
       closeImagePreview();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepImagePreview(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepImagePreview(1);
     }
   });
   return overlay;
 }
 
-function openImagePreview(image) {
-  const src = image?.local_url || image?.source_url || "";
-  if (!src) return;
+function renderImagePreview() {
   const overlay = ensureImagePreviewOverlay();
+  const images = state.imagePickerImages || [];
+  const index = images.findIndex((image) => imageKey(image) === state.imagePreviewKey);
+  const image = index >= 0 ? images[index] : null;
   const img = overlay.querySelector(".image-preview-img");
-  img.src = src;
-  img.alt = `第 ${image.index || ""} 张图片`;
+  const counter = overlay.querySelector(".image-preview-counter");
+  const prev = overlay.querySelector(".image-preview-nav.is-prev");
+  const next = overlay.querySelector(".image-preview-nav.is-next");
+  if (!image) {
+    closeImagePreview();
+    return;
+  }
+  img.src = image.local_url || image.source_url || "";
+  img.alt = `第 ${image.index || index + 1} 张图片`;
+  const hasMultiple = images.length > 1;
+  prev.disabled = !hasMultiple;
+  next.disabled = !hasMultiple;
+  counter.textContent = `${index + 1} / ${images.length}`;
+  resetImageZoom();
+  updateAnnotationBar();
+  redrawAnnotations();
   overlay.classList.add("is-open");
   state.imagePreviewOpen = true;
+  window.requestAnimationFrame(positionPreviewStartButton);
+}
+
+function openImagePreview(image) {
+  if (!image) return;
+  rememberMaterialDraft(state.imagePreviewKey);
+  state.imagePreviewKey = imageKey(image);
+  restoreMaterialDraftFor(state.imagePreviewKey);
+  renderImagePreview();
+  // 点图即进入拆图分屏，不需要再点「开始」
+  toggleImagePreviewSplit(true);
+}
+
+const MATERIAL_TAG_FIELD_KEYS = [
+  "compositionTagsInput",
+  "colorTagsInput",
+  "actionTagsInput",
+  "clothingTagsInput",
+  "moodTagsInput",
+  "peopleTagsInput",
+  "lightTagsInput",
+  "sceneInput",
+  "timeTagsInput",
+  "weatherTagsInput",
+  "angleTagsInput",
+  "focalLengthTagsInput",
+  "customTagsInput",
+];
+
+const MATERIAL_PLAIN_FIELD_KEYS = [
+  "shotTypeSelect",
+  "learningNoteTextarea",
+  "remakeHintTextarea",
+  "materialStatusSelect",
+  "materialRatingSelect",
+];
+
+function captureMaterialFormState() {
+  const snapshot = { tags: {}, plain: {}, remakeReady: false };
+  MATERIAL_TAG_FIELD_KEYS.forEach((key) => {
+    const input = el[key];
+    const field = input ? state.tokenFields.get(input) : null;
+    snapshot.tags[key] = field ? field.getValues() : [];
+  });
+  MATERIAL_PLAIN_FIELD_KEYS.forEach((key) => {
+    const node = el[key];
+    if (node) snapshot.plain[key] = node.value;
+  });
+  snapshot.remakeReady = Boolean(el.remakeReadyCheckbox?.checked);
+  return snapshot;
+}
+
+function restoreMaterialFormState(snapshot) {
+  const source = snapshot || state.materialFormDefaults || { tags: {}, plain: {} };
+  MATERIAL_TAG_FIELD_KEYS.forEach((key) => {
+    const input = el[key];
+    const field = input ? state.tokenFields.get(input) : null;
+    if (field) field.setValues((source.tags && source.tags[key]) || []);
+  });
+  MATERIAL_PLAIN_FIELD_KEYS.forEach((key) => {
+    const node = el[key];
+    if (!node) return;
+    const value = source.plain && key in source.plain ? source.plain[key] : "";
+    node.value = value;
+  });
+  if (el.remakeReadyCheckbox) {
+    el.remakeReadyCheckbox.checked = Boolean(source.remakeReady);
+  }
+  setImageMaterialNotice("", "");
+}
+
+function rememberMaterialDraft(key) {
+  if (!key) return;
+  if (!state.materialDrafts) state.materialDrafts = new Map();
+  state.materialDrafts.set(key, captureMaterialFormState());
+}
+
+const MATERIAL_GROUP_TO_FIELD = {
+  composition: "compositionTagsInput",
+  color: "colorTagsInput",
+  action: "actionTagsInput",
+  clothing: "clothingTagsInput",
+  mood: "moodTagsInput",
+  people: "peopleTagsInput",
+  light: "lightTagsInput",
+  scene: "sceneInput",
+  time: "timeTagsInput",
+  weather: "weatherTagsInput",
+  angle: "angleTagsInput",
+  focal_length: "focalLengthTagsInput",
+  shot: "shotTypeSelect",
+  custom: "customTagsInput",
+};
+
+function snapshotFromMaterial(material) {
+  if (!material) return null;
+  const snapshot = { tags: {}, plain: {}, remakeReady: Boolean(material.remake_ready) };
+  Object.entries(MATERIAL_GROUP_TO_FIELD).forEach(([group, fieldKey]) => {
+    const values = (material.tags && material.tags[group]) || [];
+    if (fieldKey === "shotTypeSelect") {
+      snapshot.plain.shotTypeSelect = values[0] || "";
+    } else {
+      snapshot.tags[fieldKey] = values;
+    }
+  });
+  snapshot.plain.learningNoteTextarea = material.learning_note || "";
+  snapshot.plain.remakeHintTextarea = material.remake_hint || "";
+  snapshot.plain.materialStatusSelect = material.status || "";
+  snapshot.plain.materialRatingSelect = material.rating ? String(material.rating) : "";
+  return snapshot;
+}
+
+function restoreMaterialDraftFor(key) {
+  if (!state.materialDrafts) state.materialDrafts = new Map();
+  const draft = state.materialDrafts.get(key);
+  if (draft) {
+    restoreMaterialFormState(draft);
+    return;
+  }
+  const image = (state.imagePickerImages || []).find((item) => imageKey(item) === key);
+  const material = image ? state.materialByImage?.get(Number(image.index)) : null;
+  restoreMaterialFormState(material ? snapshotFromMaterial(material) : null);
+}
+
+async function loadMaterialsForCurrentNote(pageId) {
+  if (!pageId) return;
+  try {
+    const data = await requestJson(`/api/materials/for-note?page_id=${encodeURIComponent(pageId)}`);
+    const map = new Map();
+    (data.materials || []).forEach((material) => {
+      const index = Number(material.image_index) || 0;
+      if (index) map.set(index, material);
+    });
+    state.materialByImage = map;
+  } catch (error) {
+    state.materialByImage = new Map();
+  }
+}
+
+function stepImagePreview(delta) {
+  const images = state.imagePickerImages || [];
+  if (images.length <= 1) return;
+  const current = images.findIndex((image) => imageKey(image) === state.imagePreviewKey);
+  if (current < 0) return;
+  const nextIndex = (current + delta + images.length) % images.length;
+  // 切换图片：先存下当前这张的填写内容，再恢复目标图片自己的（没有就重置）
+  rememberMaterialDraft(state.imagePreviewKey);
+  state.imagePreviewKey = imageKey(images[nextIndex]);
+  restoreMaterialDraftFor(state.imagePreviewKey);
+  // 分屏填标签时，切换图片就把选中项切换到当前这张，保证保存的是眼前这张
+  const overlay = document.querySelector("#imagePreviewOverlay");
+  if (overlay?.classList.contains("is-split")) {
+    state.selectedImageKeys = new Set([state.imagePreviewKey]);
+    renderImagePicker();
+  }
+  renderImagePreview();
 }
 
 function closeImagePreview() {
   const overlay = document.querySelector("#imagePreviewOverlay");
   if (!overlay) return;
+  toggleImagePreviewSplit(false);
   overlay.classList.remove("is-open");
   state.imagePreviewOpen = false;
+  state.imagePreviewKey = "";
 }
 
 function fileToDataUrl(file) {
@@ -2377,17 +5064,17 @@ function nextPastedImageIndex(offset = 0) {
   return maxIndex + offset + 1;
 }
 
-async function addImageFilesToPicker(files) {
+async function addImageFilesToPicker(files, { source = "clipboard" } = {}) {
   const imageFiles = Array.from(files || []).filter((file) =>
     String(file?.type || "").startsWith("image/")
   );
   if (!imageFiles.length) {
-    setImageMaterialNotice("剪切板里没有可用图片。", "error");
+    setImageMaterialNotice("没有可用图片。", "error");
     return;
   }
 
   if (state.imagePickerImages.length + imageFiles.length > 20) {
-    setImageMaterialNotice("单次最多保留 20 张待保存图片，请先保存或减少粘贴数量。", "error");
+    setImageMaterialNotice("单次最多保留 20 张待保存图片，请先保存或减少添加数量。", "error");
     return;
   }
 
@@ -2397,20 +5084,21 @@ async function addImageFilesToPicker(files) {
       const dataUrl = await fileToDataUrl(file);
       const index = nextPastedImageIndex(offset);
       imported.push({
-        client_id: `pasted-${Date.now()}-${offset}`,
+        client_id: `${source}-${Date.now()}-${offset}`,
         source_url: dataUrl,
         local_url: dataUrl,
         index,
-        title: `剪切板图片 #${index}`,
-        pasted: true,
+        title: `${source === "upload" ? "上传图片" : "剪切板图片"} #${index}`,
+        pasted: source !== "upload",
+        uploaded: source === "upload",
       });
     }
     state.imagePickerImages = [...state.imagePickerImages, ...imported];
     imported.forEach((image) => state.selectedImageKeys.add(imageKey(image)));
     renderImagePicker();
-    setImageMaterialNotice(`已加入 ${imported.length} 张剪切板图片。`, "success");
+    setImageMaterialNotice(`已加入 ${imported.length} 张图片。`, "success");
   } catch (error) {
-    setImageMaterialNotice(error.message || "读取剪切板图片失败。", "error");
+    setImageMaterialNotice(error.message || "读取图片失败。", "error");
   }
 }
 
@@ -2442,6 +5130,9 @@ async function openImagePicker(pageId, { refresh = false } = {}) {
     if (state.imagePickerImages.length === 1) {
       state.selectedImageKeys.add(imageKey(state.imagePickerImages[0]));
     }
+    // 拉取这篇笔记已保存的素材，重新进入拆图时回填每张图选过的标签
+    state.materialDrafts = new Map();
+    await loadMaterialsForCurrentNote(pageId);
     renderImagePicker();
   } catch (error) {
     el.imagePickerGrid.innerHTML = `<div class="image-picker-empty">${escapeHtml(error.message)}</div>`;
@@ -2470,7 +5161,16 @@ function selectedImageItems() {
 async function submitPhotoMaterials(event) {
   event.preventDefault();
   if (state.imagePickerBusy) return;
-  const selected = selectedImageItems();
+  const previewOverlay = document.querySelector("#imagePreviewOverlay");
+  const focusImage =
+    state.imagePreviewOpen && state.imagePreviewKey
+      ? (state.imagePickerImages || []).find((image) => imageKey(image) === state.imagePreviewKey)
+      : null;
+  const inSplitMode = Boolean(
+    previewOverlay?.classList.contains("is-split") && state.imagePreviewOpen && state.imagePreviewKey
+  );
+  // 只要预览开着，就只保存眼前这一张，避免把同一套标签写到多张图上
+  const selected = focusImage ? [focusImage] : selectedImageItems();
   if (!selected.length) {
     setImageMaterialNotice("请先选择至少一张图片。", "error");
     return;
@@ -2536,8 +5236,22 @@ async function submitPhotoMaterials(event) {
         createdLinks
       );
       setMessage(data.message || "摄影素材已保存。", "success");
-      state.selectedImageKeys = new Set();
-      renderImagePicker();
+      notifyMaterialsUpdated();
+      const overlay = previewOverlay;
+      if (inSplitMode) {
+        // 分屏里保存：保留当前这张的勾选、标签和右侧滚动位置
+        const side = overlay.querySelector(".image-preview-side");
+        const sideScroll = side ? side.scrollTop : 0;
+        state.selectedImageKeys = new Set([state.imagePreviewKey]);
+        rememberMaterialDraft(state.imagePreviewKey);
+        renderImagePicker();
+        if (side) side.scrollTop = sideScroll;
+        if (!overlay.classList.contains("is-split")) toggleImagePreviewSplit(true);
+      } else {
+        state.selectedImageKeys = new Set();
+        renderImagePicker();
+        if (state.imagePreviewOpen) closeImagePreview();
+      }
     }
   } catch (error) {
     const helpText = error.message.includes("NOTION_MATERIAL_DATABASE_ID")
@@ -2593,8 +5307,10 @@ function renderCard(note) {
   const status = note.status || "";
   const statusClass = status ? "" : "is-empty";
 
-  const tagChips = renderChips(splitTags(note.tags), "tag", { colorful: true });
-  const albumChips = renderAlbumChips(note.albums || []);
+  const tagRemoveMode = state.tagRemoveModePageId === note.id;
+  const tagChips = renderEditableTags(splitTags(note.tags), note.id, tagRemoveMode, state.tagRemoveSelection);
+  const removeMode = state.albumRemoveModePageId === note.id;
+  const albumChips = renderAlbumChips(note.albums || [], note.id, removeMode, state.albumRemoveSelection);
 
   const coverHtml = cover
     ? `<img class="cover-img" src="${escapeAttr(cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="onCoverError(this)" />`
@@ -2615,12 +5331,14 @@ function renderCard(note) {
                 class="author-copy"
                 type="button"
                 data-author="${escapeAttr(note.author)}"
-                title="点击复制作者名"
-                aria-label="复制作者名 ${escapeAttr(note.author)}"
+                data-note-url="${escapeAttr(note.url || "")}"
+                data-author-url="${escapeAttr(note.author_url || "")}"
+                title="点击打开作者主页（按昵称搜索）｜Shift+点击复制作者名"
+                aria-label="打开作者主页 ${escapeAttr(note.author)}"
               >
                 <span class="author-mark" aria-hidden="true">@</span>
                 <span class="author-name">${escapeHtml(note.author)}</span>
-                <span class="author-copy-state" aria-hidden="true">复制</span>
+                <span class="author-copy-state" aria-hidden="true">↗</span>
               </button>
             `
             : ""
@@ -2630,6 +5348,10 @@ function renderCard(note) {
           <div class="card-bottom-row card-bottom-row-albums">
             <div class="card-bottom-albums">
               ${albumChips}
+              <span class="album-tools">
+                <button class="album-tool album-tool-add" type="button" data-page-id="${escapeAttr(note.id)}" title="给这篇增加专辑" aria-label="增加专辑">＋</button>
+                <button class="album-tool album-tool-remove${removeMode ? " is-active" : ""}" type="button" data-page-id="${escapeAttr(note.id)}" title="${removeMode ? "退出移除模式" : "进入移除专辑模式"}" aria-label="移除专辑">－</button>
+              </span>
             </div>
             <button class="card-bottom-split split-images-button" type="button" data-page-id="${escapeAttr(note.id)}">拆图</button>
           </div>
@@ -2669,16 +5391,57 @@ function renderChips(items, className = "tag", { colorful = false } = {}) {
     .join("")}</div>`;
 }
 
-function renderAlbumChips(items) {
-  if (!items.length) return "";
+function renderEditableTags(items, pageId, removeMode = false, removeSelection = null) {
+  const selected = removeSelection instanceof Set ? removeSelection : new Set();
+  const chips = (items || [])
+    .map((item) => {
+      const picked = removeMode && selected.has(item);
+      const classes = [
+        "tag",
+        `is-color-${stableTagColorIndex(item)}`,
+        "tag-editable",
+        removeMode ? "is-remove-mode" : "",
+        picked ? "is-remove-target" : "",
+      ].filter(Boolean).join(" ");
+      const hint = removeMode
+        ? (picked ? "再点一下取消选中" : "点击选中，再点 － 删除")
+        : "标签";
+      return `
+        <span class="${classes}" data-tag="${escapeAttr(item)}" data-page-id="${escapeAttr(pageId)}" title="${hint}">
+          <span class="tag-label">${escapeHtml(item)}</span>
+          ${removeMode ? `<span class="tag-mark">${picked ? "×" : "○"}</span>` : ""}
+        </span>`;
+    })
+    .join("");
+  return `<div class="tag-list tag-list-editable" data-page-id="${escapeAttr(pageId)}">${chips}<span class="tag-tools"><button class="tag-tool tag-tool-add" type="button" title="添加标签" aria-label="添加标签">＋</button><button class="tag-tool tag-tool-remove${removeMode ? " is-active" : ""}" type="button" title="${removeMode ? "删除选中的标签" : "进入删除标签模式"}" aria-label="删除标签">－</button></span></div>`;
+}
+
+function renderAlbumChips(items, pageId = "", removeMode = false, removeSelection = null) {
+  const selected = removeSelection instanceof Set ? removeSelection : new Set();
+  if (!items.length) {
+    return pageId
+      ? `<div class="album-list" aria-label="当前专辑"><span class="album-chip is-clickable is-empty${removeMode ? " is-remove-mode" : ""}" data-page-id="${escapeAttr(pageId)}" title="点击选择专辑"><span class="album-chip-label">未分类</span><span class="album-chip-caret">▾</span></span></div>`
+      : "";
+  }
   return `<div class="album-list" aria-label="当前专辑">${items
-    .map(
-      (item) => `
-        <span class="album-chip" title="专辑：${escapeAttr(item)}" aria-label="专辑：${escapeAttr(item)}">
+    .map((item) => {
+      const isPicked = removeMode && selected.has(item);
+      const classes = [
+        "album-chip",
+        pageId ? "is-clickable" : "",
+        removeMode ? "is-remove-mode" : "",
+        isPicked ? "is-remove-target" : "",
+      ].filter(Boolean).join(" ");
+      const hint = removeMode
+        ? (isPicked ? "再点一下取消选中" : "点击选中，再点 － 删除")
+        : "点击切换专辑";
+      return `
+        <span class="${classes}" ${pageId ? `data-page-id="${escapeAttr(pageId)}" data-album="${escapeAttr(item)}"` : ""} title="${pageId ? hint : `专辑：${escapeAttr(item)}`}" aria-label="专辑：${escapeAttr(item)}">
           <span class="album-chip-label">${escapeHtml(item)}</span>
+          ${pageId ? `<span class="album-chip-caret">${removeMode ? (isPicked ? "×" : "○") : "▾"}</span>` : ""}
         </span>
-      `
-    )
+      `;
+    })
     .join("")}</div>`;
 }
 
@@ -3075,7 +5838,11 @@ function initializeTokenFields() {
   for (const [inputKey, label, options] of [...TOKEN_FIELD_INPUTS, ...MATERIAL_TOKEN_FIELD_INPUTS]) {
     const input = el[inputKey];
     if (!input || state.tokenFields.has(input)) continue;
-    state.tokenFields.set(input, new TokenField(input, label, options));
+    const isMaterialField = MATERIAL_TOKEN_FIELD_INPUTS.some(([key]) => key === inputKey);
+    state.tokenFields.set(
+      input,
+      new TokenField(input, label, isMaterialField ? { ...options, persistKey: inputKey } : options)
+    );
   }
 }
 
@@ -3117,6 +5884,7 @@ function bindEvents() {
       openImagePicker(state.imagePickerNoteId, { refresh: true });
     }
   });
+  el.imageDownloadButton?.addEventListener("click", openImageDownloadDialog);
   el.imagePasteZone?.addEventListener("click", () => {
     el.imagePasteZone.focus();
   });
@@ -3144,8 +5912,21 @@ function bindEvents() {
     }
   });
   el.imagePickerGrid.addEventListener("click", (event) => {
+    const removeButton = event.target.closest(".image-tile-remove");
+    if (removeButton) {
+      event.preventDefault();
+      const tile = removeButton.closest(".image-tile");
+      removePickerImage(removeButton.dataset.removeKey || tile?.dataset.imageKey || "");
+      return;
+    }
     const tile = event.target.closest(".image-tile");
     if (!tile) return;
+    if (tile.dataset.videoUrl) {
+      event.preventDefault();
+      openVideoSplit(tile.dataset.noteUrl, tile.dataset.videoTitle || "视频", tile.dataset.videoUrl, tile.dataset.notePageId);
+      return;
+    }
+    if (!tile.dataset.imageKey) return;
     event.preventDefault();
     if (event.target.closest(".image-tile-preview")) {
       const image = state.imagePickerImages.find(
@@ -3162,6 +5943,10 @@ function bindEvents() {
     const materialsWindow = window.open("/materials.html", "_blank");
     window.setTimeout(() => publishBackgroundToMaterials(materialsWindow), 250);
     window.setTimeout(() => publishBackgroundToMaterials(materialsWindow), 900);
+  });
+  document.querySelector("#trashButton")?.addEventListener("click", openTrash);
+  el.aestheticButton?.addEventListener("click", () => {
+    window.open("/aesthetic.html", "_blank", "noopener,noreferrer");
   });
   el.statusSelect.addEventListener("change", loadNotes);
   el.albumFilterSelect.addEventListener("change", loadNotes);
@@ -3311,6 +6096,9 @@ async function init() {
   registerServiceWorker();
   loadSavedBackground();
   bindEvents();
+  bindDockToggle();
+  enhanceActionSelects();
+  state.materialFormDefaults = captureMaterialFormState();
   restoreDescriptionPanelState();
   try {
     await loadAlbums();
@@ -3335,3 +6123,409 @@ function registerServiceWorker() {
 }
 
 init();
+
+// ------------------------------------------------------- 上方控制区折叠
+function setDockCollapsed(collapsed, options = {}) {
+  const dock = document.querySelector("#controlDock");
+  const button = document.querySelector("#dockToggle");
+  if (!dock || !button) return;
+  state.dockCollapsed = collapsed;
+  if (collapsed) {
+    if (!options.instant) {
+      dock.style.maxHeight = `${dock.scrollHeight}px`;
+      // 强制回流后再收，动画才生效
+      void dock.offsetHeight;
+    }
+    dock.classList.add("is-collapsed");
+    dock.style.maxHeight = "0px";
+  } else {
+    dock.classList.remove("is-collapsed");
+    dock.style.maxHeight = `${dock.scrollHeight}px`;
+    window.setTimeout(() => {
+      if (!state.dockCollapsed) dock.style.maxHeight = "";
+    }, 360);
+  }
+  const arrow = button.querySelector(".dock-toggle-arrow") || button;
+  arrow.textContent = collapsed ? "⌄" : "⌃";
+  button.setAttribute("aria-expanded", String(!collapsed));
+  button.title = collapsed ? "展开上方区域" : "收起上方区域";
+  try {
+    window.localStorage.setItem("xhs.dockCollapsed", collapsed ? "1" : "0");
+  } catch (error) {
+    // 忽略存储失败
+  }
+}
+
+function bindDockToggle() {
+  const button = document.querySelector("#dockToggle");
+  const dock = document.querySelector("#controlDock");
+  if (!button || !dock) return;
+  button.addEventListener("click", () => setDockCollapsed(!state.dockCollapsed));
+  let collapsed = false;
+  try {
+    collapsed = window.localStorage.getItem("xhs.dockCollapsed") === "1";
+  } catch (error) {
+    collapsed = false;
+  }
+  if (collapsed) setDockCollapsed(true, { instant: true });
+}
+// ------------------------------------------------------- 自定义下拉（避免弹出列表被面板裁切）
+let actionSelectMenuEl = null;
+
+function closeActionSelectMenu() {
+  if (!actionSelectMenuEl) return;
+  actionSelectMenuEl.remove();
+  actionSelectMenuEl = null;
+  document.removeEventListener("click", handleActionMenuOutside, true);
+  document.removeEventListener("keydown", handleActionMenuKey, true);
+}
+
+function handleActionMenuOutside(event) {
+  if (!actionSelectMenuEl) return;
+  if (actionSelectMenuEl.contains(event.target)) return;
+  closeActionSelectMenu();
+}
+
+function handleActionMenuKey(event) {
+  if (event.key === "Escape") closeActionSelectMenu();
+}
+
+function syncActionSelectTriggers() {
+  document.querySelectorAll(".action-select-trigger").forEach((trigger) => {
+    const select = trigger.nextElementSibling;
+    if (!select || select.tagName !== "SELECT") return;
+    const option = select.options[select.selectedIndex];
+    const label = option ? option.textContent : "";
+    if (trigger.textContent !== label) trigger.textContent = label;
+    if (trigger.disabled !== select.disabled) trigger.disabled = select.disabled;
+  });
+}
+
+function openActionSelectMenu(select, trigger) {
+  closeActionSelectMenu();
+  syncActionSelectTriggers();
+  const options = Array.from(select.options);
+  if (!options.length) return;
+  const rect = trigger.getBoundingClientRect();
+  const menu = document.createElement("div");
+  menu.className = "action-select-menu";
+  menu.setAttribute("role", "listbox");
+  const width = Math.min(Math.max(rect.width, 220), window.innerWidth - 16);
+  menu.style.width = `${width}px`;
+  menu.style.left = `${Math.min(Math.max(8, rect.left), window.innerWidth - width - 8)}px`;
+  const below = window.innerHeight - rect.bottom - 14;
+  const above = rect.top - 14;
+  const openUp = below < 200 && above > below;
+  menu.style.maxHeight = `${Math.min(400, Math.max(150, openUp ? above : below))}px`;
+  if (openUp) menu.style.bottom = `${window.innerHeight - rect.top + 6}px`;
+  else menu.style.top = `${rect.bottom + 6}px`;
+
+  const searchable = options.length > 8;
+  menu.innerHTML = `
+    ${searchable ? '<input class="action-select-search" type="search" placeholder="搜索…" autocomplete="off" />' : ""}
+    <div class="action-select-list"></div>
+  `;
+  const list = menu.querySelector(".action-select-list");
+  const render = (keyword = "") => {
+    const text = keyword.trim().toLowerCase();
+    list.innerHTML = "";
+    const matched = options.filter(
+      (option) => !text || String(option.textContent || "").toLowerCase().includes(text)
+    );
+    if (!matched.length) {
+      const empty = document.createElement("div");
+      empty.className = "action-select-empty";
+      empty.textContent = "没有匹配项";
+      list.appendChild(empty);
+      return;
+    }
+    matched.forEach((option) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "action-select-item";
+      item.setAttribute("role", "option");
+      item.textContent = option.textContent || "";
+      if (option.value === select.value) item.classList.add("is-selected");
+      if (option.disabled) item.disabled = true;
+      item.addEventListener("click", (itemEvent) => {
+        itemEvent.stopPropagation();
+        select.value = option.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        closeActionSelectMenu();
+      });
+      list.appendChild(item);
+    });
+  };
+  render();
+  document.body.appendChild(menu);
+  actionSelectMenuEl = menu;
+  const search = menu.querySelector(".action-select-search");
+  search?.addEventListener("input", () => render(search.value));
+  const selectedItem = menu.querySelector(".action-select-item.is-selected");
+  selectedItem?.scrollIntoView({ block: "nearest" });
+  if (search) search.focus();
+  window.setTimeout(() => {
+    document.addEventListener("click", handleActionMenuOutside, true);
+    document.addEventListener("keydown", handleActionMenuKey, true);
+  }, 0);
+}
+
+function enhanceActionSelects() {
+  for (const id of ["batchStatusSelect"]) {
+    const select = document.querySelector(`#${id}`);
+    if (!select || select.dataset.customSelect === "1") continue;
+    select.dataset.customSelect = "1";
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "action-select action-select-trigger";
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-label", select.getAttribute("aria-label") || "选择");
+    select.parentNode.insertBefore(trigger, select);
+    select.classList.add("action-select-native");
+    // 双保险：内联隐藏，避免旧 CSS 缓存时原生 select 与自定义按钮同时出现
+    select.style.display = "none";
+    select.setAttribute("aria-hidden", "true");
+    select.tabIndex = -1;
+    const sync = () => {
+      const option = select.options[select.selectedIndex];
+      trigger.textContent = option ? option.textContent : "";
+      trigger.disabled = select.disabled;
+    };
+    sync();
+    new MutationObserver(sync).observe(select, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled"],
+    });
+    select.addEventListener("change", sync);
+    trigger.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openActionSelectMenu(select, trigger);
+    });
+  }
+  document.addEventListener("click", syncActionSelectTriggers, true);
+}
+// ------------------------------------------------------- 下载原图（按需实时抓取）
+function closeImageDownloadDialog() {
+  const dialog = document.querySelector("#imageDownloadDialog");
+  if (dialog) dialog.remove();
+}
+
+function notifyMaterialsUpdated() {
+  try {
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel("xhs-materials");
+      channel.postMessage({ type: "materials-updated", at: Date.now() });
+      channel.close();
+    }
+    window.localStorage.setItem("xhs.materialsUpdatedAt", String(Date.now()));
+  } catch (error) {
+    // 忽略广播失败
+  }
+}
+
+function openImageDownloadDialog() {
+  closeImageDownloadDialog();
+  const images = (state.imagePickerImages || []).slice();
+  if (!images.length) {
+    setMessage("当前还没有可下载的图片，先点「重新提取图片」。", "error");
+    return;
+  }
+  const note = getNoteById(state.imagePickerNoteId);
+  const dialog = document.createElement("div");
+  dialog.id = "imageDownloadDialog";
+  dialog.className = "image-download-dialog";
+  dialog.innerHTML = `
+    <div class="image-download-panel" role="dialog" aria-modal="true" aria-label="下载原图">
+      <header class="image-download-head">
+        <div>
+          <strong>下载原图</strong>
+          <small>按原地址实时下载，不使用本地缓存</small>
+        </div>
+        <button type="button" class="image-download-close" aria-label="关闭">×</button>
+      </header>
+      <div class="image-download-tools">
+        <label class="image-download-all">
+          <input type="checkbox" id="imageDownloadAll" />
+          <span>全部选择</span>
+        </label>
+        <span class="image-download-count">已选 0 / ${images.length} 张</span>
+      </div>
+      <div class="image-download-grid">
+        ${images
+          .map((image, index) => {
+            const key = imageKey(image);
+            const preview = image.local_url || image.source_url || "";
+            return `
+              <label class="image-download-item">
+                <input type="checkbox" data-download-key="${escapeAttr(key)}" data-download-url="${escapeAttr(image.source_url || "")}" data-download-index="${image.index || index + 1}" />
+                <img src="${escapeAttr(preview)}" alt="" loading="lazy" />
+                <span class="image-download-index">#${image.index || index + 1}</span>
+              </label>
+            `;
+          })
+          .join("")}
+      </div>
+      <footer class="image-download-foot">
+        <span class="image-download-hint">勾选后点下载，会打包成 zip</span>
+        <div class="image-download-actions">
+          <button type="button" class="secondary-button image-download-cancel">取消</button>
+          <button type="button" class="primary-button image-download-confirm">下载选中</button>
+        </div>
+      </footer>
+    </div>
+  `;
+  document.body.appendChild(dialog);
+
+  const allCheckbox = dialog.querySelector("#imageDownloadAll");
+  const itemCheckboxes = [...dialog.querySelectorAll("[data-download-key]")];
+  const countLabel = dialog.querySelector(".image-download-count");
+  const confirmButton = dialog.querySelector(".image-download-confirm");
+  const syncCount = () => {
+    const checked = itemCheckboxes.filter((box) => box.checked).length;
+    countLabel.textContent = `已选 ${checked} / ${images.length} 张`;
+    allCheckbox.checked = checked === images.length && checked > 0;
+    allCheckbox.indeterminate = checked > 0 && checked < images.length;
+    confirmButton.disabled = checked === 0;
+  };
+  allCheckbox.addEventListener("change", () => {
+    itemCheckboxes.forEach((box) => {
+      box.checked = allCheckbox.checked;
+    });
+    syncCount();
+  });
+  itemCheckboxes.forEach((box) => box.addEventListener("change", syncCount));
+  syncCount();
+
+  dialog.querySelector(".image-download-close")?.addEventListener("click", closeImageDownloadDialog);
+  dialog.querySelector(".image-download-cancel")?.addEventListener("click", closeImageDownloadDialog);
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) closeImageDownloadDialog();
+  });
+
+  confirmButton.addEventListener("click", async () => {
+    const items = itemCheckboxes
+      .filter((box) => box.checked)
+      .map((box) => ({
+        key: box.dataset.downloadKey,
+        url: box.dataset.downloadUrl || "",
+        index: box.dataset.downloadIndex || "",
+      }));
+    if (!items.length) return;
+    // 小红书未登录时只能拿到压缩图，先让用户选择：登录 or 继续
+    if (!window.__xhsPromptSkip) {
+      const hasXhs = items.some((item) => /xhscdn\.com|xiaohongshu\.com/i.test(item.url || ""));
+      if (hasXhs) {
+        let loggedIn = true;
+        try {
+          const session = await fetch("/api/xhs/session").then((response) => response.json());
+          loggedIn = Boolean(session.logged_in);
+        } catch (error) {
+          loggedIn = true;
+        }
+        if (!loggedIn) {
+          promptXhsLogin(() => {
+            window.__xhsPromptSkip = true;
+            confirmButton.click();
+          });
+          return;
+        }
+      }
+    }
+    confirmButton.disabled = true;
+    const originalText = confirmButton.textContent;
+    confirmButton.textContent = "正在下载原图…";
+    try {
+      const response = await fetch("/api/notes/images/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_id: state.imagePickerNoteId, items }),
+      });
+      if (!response.ok) {
+        let message = "下载失败";
+        try {
+          const data = await response.json();
+          message = data.error || message;
+        } catch (error) {
+          // ignore
+        }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const count = response.headers.get("X-Downloaded-Count") || items.length;
+      const failed = Number(response.headers.get("X-Failed-Count") || 0);
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const match = /filename="([^"]+)"/.exec(disposition);
+      const filename = match ? match[1] : `xhs-images-${Date.now()}.zip`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      setMessage(
+        failed ? `已下载 ${count} 张原图，${failed} 张失败（可重试）` : `已下载 ${count} 张原图`,
+        failed ? "error" : "success"
+      );
+      closeImageDownloadDialog();
+    } catch (error) {
+      setMessage(error.message || "下载失败", "error");
+      confirmButton.disabled = false;
+      confirmButton.textContent = originalText;
+    }
+  });
+}
+function promptXhsLogin(onContinue) {
+  const existing = document.querySelector("#xhsLoginDialog");
+  if (existing) existing.remove();
+  const dialog = document.createElement("div");
+  dialog.id = "xhsLoginDialog";
+  dialog.className = "image-download-dialog";
+  dialog.innerHTML = `
+    <div class="xhs-login-panel" role="dialog" aria-modal="true" aria-label="小红书未登录">
+      <header class="image-download-head">
+        <div>
+          <strong>小红书未登录</strong>
+          <small>未登录只能下载 1040 宽的压缩图（webp）</small>
+        </div>
+        <button type="button" class="xhs-login-close" aria-label="关闭">×</button>
+      </header>
+      <div class="xhs-login-body">
+        <p>登录后可下载更高清的原图。登录方式：</p>
+        <ol>
+          <li>点「去登录」打开小红书网页版并扫码登录</li>
+          <li>把浏览器 Cookie 里的 <code>web_session</code> 填到
+            <code>program/config.json</code> 的 <code>XHS_COOKIE</code></li>
+          <li>重启服务后再回来下载</li>
+        </ol>
+        <p class="xhs-login-note">不想登录也没关系，点「继续下载」拿到的就是目前能拿到的最清晰版本。</p>
+      </div>
+      <footer class="image-download-foot">
+        <span class="image-download-hint">选择继续会下载压缩图</span>
+        <div class="image-download-actions">
+          <button type="button" class="secondary-button xhs-login-continue">继续下载</button>
+          <button type="button" class="primary-button xhs-login-go">去登录</button>
+        </div>
+      </footer>
+    </div>
+  `;
+  document.body.appendChild(dialog);
+  const close = () => dialog.remove();
+  dialog.querySelector(".xhs-login-close")?.addEventListener("click", close);
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) close();
+  });
+  dialog.querySelector(".xhs-login-continue")?.addEventListener("click", () => {
+    close();
+    if (typeof onContinue === "function") onContinue();
+  });
+  dialog.querySelector(".xhs-login-go")?.addEventListener("click", () => {
+    window.open("https://www.xiaohongshu.com/explore", "_blank", "noopener,noreferrer");
+    setMessage("已打开小红书：登录后把 Cookie 里的 web_session 填到 config.json 的 XHS_COOKIE", "success");
+    close();
+  });
+}

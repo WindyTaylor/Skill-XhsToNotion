@@ -12,9 +12,10 @@ const materialsState = {
   excludeTags: [],      // 排除标签列表（字符串数组，跨所有标签组匹配）
   nav: "all",
   tagValuesByGroup: {}, // { composition: { '三分法': count, ... }, ... }
-  quickGroups: ["mood", "clothing", "action"],
+  quickGroups: [],
   photoFolders: [],
   activePhotoFolderId: null,
+  checkedIds: new Set(),
   // Drag & drop
   dragStartId: null,
 };
@@ -241,6 +242,7 @@ function bindEl(id) { el[id] = document.querySelector("#" + id); }
   "materialsDetailLearningText", "materialsDetailRemake",
   "materialsDetailRemakeText",   "materialsDetailSourceLink",
   "materialsDetailNotionLink", "materialsDetailPreviewBtn",
+  "materialsDetailDeleteBtn",
   "materialsDetailResplitBtn",
   "materialsDeselectBtn",
   "materialsNavAll", "materialsNavRemake",
@@ -250,6 +252,9 @@ function bindEl(id) { el[id] = document.querySelector("#" + id); }
   "materialsExcludeInput", "materialsExcludeChips",
   "materialsPositiveTagsRow", "materialsPositiveChips",
   "materialsPhotoFolderSave", "materialsPhotoFoldersList",
+  "materialsBatchDeleteBtn", "materialsTrashButton", "materialsAestheticButton",
+  "materialsTabImages", "materialsTabVideos", "materialsImagesView", "materialsVideosView",
+  "materialsVideoGrid", "materialsVideosEmpty",
 ].forEach(bindEl);
 
 // ===================== Utilities =====================
@@ -939,6 +944,211 @@ function updateMetrics() {
 }
 
 // ===================== Grid Rendering =====================
+function toggleMaterialCheck(id) {
+  if (!id) return;
+  if (materialsState.checkedIds.has(id)) materialsState.checkedIds.delete(id);
+  else materialsState.checkedIds.add(id);
+  renderGrid();
+}
+
+function updateBatchDeleteButton() {
+  const button = el.materialsBatchDeleteBtn;
+  if (!button) return;
+  const count = materialsState.checkedIds.size;
+  button.disabled = count === 0 || materialsState.loading;
+  button.textContent = count ? `删除选中（${count}）` : "删除选中";
+}
+
+async function deleteCheckedMaterials() {
+  const ids = [...materialsState.checkedIds];
+  if (!ids.length) return;
+  if (!window.confirm(`确定把选中的 ${ids.length} 张素材移入回收站？30 天内可在回收站恢复。`)) return;
+  const button = el.materialsBatchDeleteBtn;
+  button.disabled = true;
+  button.textContent = `删除中…（${ids.length}）`;
+  try {
+    const result = await requestJson("/api/materials/delete-batch", {
+      method: "POST",
+      body: { page_ids: ids },
+    });
+    materialsState.checkedIds.clear();
+    deselectMaterial();
+    await loadMaterials();
+    updateBatchDeleteButton();
+    setMessage(
+      result.message || `已把 ${result.deleted || 0} 张素材移入回收站。`,
+      result.failed ? "error" : "success"
+    );
+  } catch (error) {
+    button.disabled = false;
+    updateBatchDeleteButton();
+    setMessage(error.message || "批量删除失败。", "error");
+  }
+}
+
+// ===================== Trash (same as main page) =====================
+function formatTrashTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function trashThumb(item) {
+  if (item.image_file) return `/trash-images/${item.image_file}`;
+  if (item.image_url && !item.image_url.startsWith("data:")) return item.image_url;
+  return "";
+}
+
+function ensureTrashOverlay() {
+  let overlay = document.querySelector("#trashOverlay");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "trashOverlay";
+  overlay.className = "trash-overlay";
+  overlay.innerHTML = `
+    <div class="trash-panel" role="dialog" aria-modal="true" aria-labelledby="trashTitle">
+      <header class="trash-header">
+        <div>
+          <h2 id="trashTitle">回收站</h2>
+          <p class="trash-hint">删除的内容保留 <strong>30 天</strong>，到期自动清理。</p>
+        </div>
+        <button class="trash-close" type="button" aria-label="关闭回收站">×</button>
+      </header>
+      <div class="trash-list" id="trashList"></div>
+      <footer class="trash-footer">
+        <span id="trashMeta" class="trash-hint"></span>
+        <button id="trashEmptyButton" class="secondary-button" type="button">清空回收站</button>
+      </footer>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay || event.target.closest(".trash-close")) {
+      overlay.classList.remove("is-open");
+    }
+  });
+  overlay.querySelector("#trashEmptyButton").addEventListener("click", emptyTrash);
+  overlay.addEventListener("click", (event) => {
+    const restoreButton = event.target.closest("[data-trash-restore]");
+    if (restoreButton) {
+      restoreTrashItem(restoreButton.dataset.trashRestore);
+      return;
+    }
+    const deleteButton = event.target.closest("[data-trash-delete]");
+    if (deleteButton) deleteTrashItem(deleteButton.dataset.trashDelete);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && overlay.classList.contains("is-open")) {
+      overlay.classList.remove("is-open");
+    }
+  });
+  return overlay;
+}
+
+function renderTrash(items) {
+  const overlay = ensureTrashOverlay();
+  const list = overlay.querySelector("#trashList");
+  const meta = overlay.querySelector("#trashMeta");
+  const kindLabels = { note: "笔记", material: "摄影素材", picker_image: "拆图图片", tag: "标签" };
+  meta.textContent = items.length ? `共 ${items.length} 项` : "";
+  if (!items.length) {
+    list.innerHTML = '<div class="trash-empty">回收站是空的。</div>';
+    return;
+  }
+  list.innerHTML = items
+    .map((item) => {
+      const thumb = trashThumb(item);
+      const label = kindLabels[item.kind] || item.kind;
+      return `
+        <article class="trash-item" data-trash-id="${escapeAttr(item.id)}">
+          <div class="trash-thumb">${thumb ? `<img src="${escapeAttr(thumb)}" alt="" referrerpolicy="no-referrer" />` : "<span>无预览</span>"}</div>
+          <div class="trash-body">
+            <div class="trash-title" title="${escapeAttr(item.title || "")}">${escapeHtml(item.title || "未命名")}</div>
+            <div class="trash-sub">
+              <span class="trash-kind">${escapeHtml(label)}</span>
+              <span>删除于 ${formatTrashTime(item.deleted_at)}</span>
+              <span>还剩 ${item.days_left} 天</span>
+            </div>
+          </div>
+          <div class="trash-actions">
+            <button class="secondary-button" type="button" data-trash-restore="${escapeAttr(item.id)}">恢复</button>
+            <button class="secondary-button is-danger" type="button" data-trash-delete="${escapeAttr(item.id)}">彻底删除</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function openTrash() {
+  const overlay = ensureTrashOverlay();
+  overlay.classList.add("is-open");
+  const list = overlay.querySelector("#trashList");
+  list.innerHTML = '<div class="trash-empty">正在加载...</div>';
+  try {
+    const data = await requestJson("/api/trash");
+    renderTrash(data.items || []);
+  } catch (error) {
+    list.innerHTML = `<div class="trash-empty">${escapeHtml(error.message || "加载失败")}</div>`;
+  }
+}
+
+async function restoreTrashItem(id) {
+  try {
+    const result = await requestJson("/api/trash/restore", {
+      method: "POST",
+      body: { id },
+    });
+    setMessage(result.message || "已恢复。", "success");
+    await openTrash();
+    if (result.kind !== "picker_image") await loadMaterials();
+  } catch (error) {
+    setMessage(error.message || "恢复失败。", "error");
+  }
+}
+
+async function deleteTrashItem(id) {
+  try {
+    await requestJson("/api/trash/delete", { method: "POST", body: { id } });
+    await openTrash();
+  } catch (error) {
+    setMessage(error.message || "删除失败。", "error");
+  }
+}
+
+async function emptyTrash() {
+  if (!window.confirm("确定清空回收站？清空后不可在这里恢复。")) return;
+  try {
+    await requestJson("/api/trash/empty", { method: "POST", body: {} });
+    await openTrash();
+    setMessage("回收站已清空。", "success");
+  } catch (error) {
+    setMessage(error.message || "清空失败。", "error");
+  }
+}
+
+async function addMaterialToAesthetic(button) {
+  const materialId = button?.dataset.aestheticId;
+  if (!materialId || button.dataset.busy === "1") return;
+  button.dataset.busy = "1";
+  const original = button.textContent;
+  button.textContent = "积累中…";
+  try {
+    const data = await requestJson("/api/aesthetic/add", {
+      method: "POST",
+      body: { material_id: materialId },
+    });
+    button.textContent = "已积累";
+    button.disabled = true;
+    setMessage(data.message || "已加入审美积累。", "success");
+  } catch (error) {
+    button.textContent = original;
+    button.dataset.busy = "0";
+    setMessage(error.message || "加入审美积累失败。", "error");
+  }
+}
+
 function renderGrid() {
   el.materialsGrid.innerHTML = materialsState.items.map(renderCard).join("");
   el.materialsEmpty.classList.toggle("is-visible", materialsState.items.length === 0);
@@ -950,38 +1160,50 @@ function renderGrid() {
     el.materialsCountText.textContent =
       visible === total ? `共 ${visible} 张图片` : `共 ${visible} / ${total} 张`;
   }
+  updateBatchDeleteButton();
 }
 
 function renderCard(item) {
   const isSelected = item.id === materialsState.selectedId;
+  const isChecked = materialsState.checkedIds.has(item.id);
   const tagEntries = [];
   // First tag = status, treated specially
   if (item.status) tagEntries.push({ text: item.status, isStatus: true });
-  // Then actual tags, up to 3
-  const tags = (item.all_tags || []).slice(0, 3);
-  tags.forEach(t => tagEntries.push({ text: t, isStatus: false }));
+  // 展示全部标签（最多 8 个，超出用 +N 提示），避免新加的标签被截断看不到
+  const allTags = item.all_tags || [];
+  const visibleTags = allTags.slice(0, 8);
+  visibleTags.forEach(t => tagEntries.push({ text: t, isStatus: false }));
+  const hiddenCount = allTags.length - visibleTags.length;
 
   const rating = Number(item.rating || 0);
   const starsHtml = rating ? `<span class="materials-card-stars">${"★".repeat(Math.max(1, Math.min(rating, 5)))}</span>` : "";
 
+  const hiddenTags = allTags.slice(8);
   const tagHtml = tagEntries.map(t =>
     `<span class="materials-card-tag${t.isStatus ? " is-status" : ""}">${escapeHtml(t.text)}</span>`
-  ).join("");
+  ).join("") + (hiddenCount > 0
+    ? `<span class="materials-card-tag is-more" title="${escapeAttr(hiddenTags.join("、"))}">+${hiddenCount}</span>`
+    : "");
 
-  const imageHtml = item.image_url
-    ? `<img src="${escapeAttr(item.image_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+  const cardImage = item.thumb_url || item.image_url;
+  const imageHtml = cardImage
+    ? `<img src="${escapeAttr(cardImage)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
     : `<div class="materials-card-image-fallback">无图片</div>`;
 
   const sourceLinkHtml = item.source_url
     ? `<a class="materials-card-source-link" href="${escapeAttr(item.source_url)}" target="_blank" rel="noreferrer" title="打开原文笔记">原文</a>`
     : "";
+  const aestheticBtnHtml = `<button class="materials-aesthetic-btn" type="button" data-aesthetic-id="${escapeAttr(item.id)}" title="把这张图加入审美积累">积累</button>`;
 
   return `
-    <article class="materials-card${isSelected ? " is-selected" : ""}" data-material-id="${escapeAttr(item.id)}" draggable="true">
+    <article class="materials-card${isSelected ? " is-selected" : ""}${isChecked ? " is-checked" : ""}" data-material-id="${escapeAttr(item.id)}" draggable="true">
       <div class="materials-card-image">
-        <div class="materials-card-select"></div>
+        <label class="materials-card-check" title="勾选后可批量删除" data-check-id="${escapeAttr(item.id)}">
+          <input type="checkbox" ${isChecked ? "checked" : ""} aria-label="选择这张素材" />
+        </label>
         ${imageHtml}
         ${sourceLinkHtml}
+        ${aestheticBtnHtml}
       </div>
       <div class="materials-card-body">
         ${tagHtml ? `<div class="materials-card-tags">${tagHtml}</div>` : ""}
@@ -1009,7 +1231,7 @@ function renderDetail(item) {
   el.materialsDetailEmpty.style.display = "none";
   el.materialsDetailContent.style.display = "block";
 
-  el.materialsDetailPreviewImg.src = item.image_url || "";
+  el.materialsDetailPreviewImg.src = item.thumb_url || item.image_url || "";
   el.materialsDetailPreviewImg.alt = item.title || "";
 
   el.materialsDetailTitle.textContent = item.title || "未命名";
@@ -1106,7 +1328,7 @@ function renderDetail(item) {
   el.materialsDetailSourceLink.style.display = item.source_url ? "" : "none";
   el.materialsDetailNotionLink.href = item.url || "#";
   el.materialsDetailNotionLink.style.display = item.url ? "" : "none";
-  el.materialsDetailPreviewBtn.style.display = item.image_url ? "" : "none";
+  el.materialsDetailPreviewBtn.style.display = (item.thumb_url || item.image_url) ? "" : "none";
 }
 
 function findItemById(id) {
@@ -1170,12 +1392,12 @@ async function removeDetailTag(item, groupKey, tagValue) {
     await requestJson("/api/materials/photo/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: {
         page_id: item.id,
         tag_group: groupKey,
         tag_value: tagValue,
         action: "remove",
-      }),
+      },
     });
     // Update local data
     if (item.tags && item.tags[groupKey]) {
@@ -1197,12 +1419,12 @@ async function addDetailTag(item, groupKey, tagValue) {
     await requestJson("/api/materials/photo/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: {
         page_id: item.id,
         tag_group: groupKey,
         tag_value: tagValue,
         action: "add",
-      }),
+      },
     });
     // Update local data
     if (!item.tags) item.tags = {};
@@ -1229,7 +1451,7 @@ function ensureAppJs() {
   if (_appJsLoadPromise) return _appJsLoadPromise;
   _appJsLoadPromise = new Promise((resolve, reject) => {
     const s = document.createElement("script");
-    s.src = "/app.js?v=20260802-material-bg-bridge";
+    s.src = "/app.js?v=20261212-video14";
     s.onload = () => { _appJsLoaded = true; resolve(); };
     s.onerror = () => reject(new Error("加载 app.js 失败"));
     document.head.appendChild(s);
@@ -1257,38 +1479,177 @@ function openResplit(item) {
 }
 
 // ===================== Lightbox (Center Enlarge) =====================
+const lightboxState = {
+  index: -1,
+  scale: 1,
+  panX: 0,
+  panY: 0,
+  zoomDrag: null,
+};
+
 function ensureLightbox() {
   if (document.querySelector(".materials-lightbox")) return;
   const lb = document.createElement("div");
   lb.className = "materials-lightbox";
   lb.innerHTML = `
     <button class="materials-lightbox-close" type="button" aria-label="关闭">×</button>
+    <button class="materials-lightbox-nav is-prev" type="button" aria-label="上一张">‹</button>
     <img class="materials-lightbox-img" src="" alt="" referrerpolicy="no-referrer" />
+    <button class="materials-lightbox-nav is-next" type="button" aria-label="下一张">›</button>
+    <div class="materials-lightbox-counter"></div>
+    <div class="materials-lightbox-zoom" hidden></div>
     <div class="materials-lightbox-caption"></div>
   `;
   document.body.appendChild(lb);
   bindLightboxEvents(lb);
 }
 
+function lightboxImages() {
+  return materialsState.items || [];
+}
+
+function applyLightboxZoom(scale, panX = null, panY = null) {
+  const lb = document.querySelector(".materials-lightbox");
+  if (!lb) return;
+  const img = lb.querySelector(".materials-lightbox-img");
+  const zoomLabel = lb.querySelector(".materials-lightbox-zoom");
+  const next = Math.min(4, Math.max(0.4, Number(scale) || 1));
+  const width = img?.offsetWidth || 0;
+  const height = img?.offsetHeight || 0;
+  const maxX = Math.max(0, (next - 1) * (width / 2) + 60);
+  const maxY = Math.max(0, (next - 1) * (height / 2) + 60);
+  let x = panX === null ? lightboxState.panX : Number(panX) || 0;
+  let y = panY === null ? lightboxState.panY : Number(panY) || 0;
+  x = Math.max(-maxX, Math.min(maxX, x));
+  y = Math.max(-maxY, Math.min(maxY, y));
+  lightboxState.scale = next;
+  lightboxState.panX = x;
+  lightboxState.panY = y;
+  if (img) {
+    img.style.transformOrigin = "50% 50%";
+    img.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(${next})`;
+  }
+  if (zoomLabel) {
+    zoomLabel.textContent = `${Math.round(next * 100)}%`;
+    zoomLabel.hidden = Math.abs(next - 1) < 0.01 && Math.abs(x) < 1 && Math.abs(y) < 1;
+  }
+}
+
+function zoomLightboxAt(clientX, clientY, targetScale) {
+  const lb = document.querySelector(".materials-lightbox");
+  const img = lb?.querySelector(".materials-lightbox-img");
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  const s0 = lightboxState.scale || 1;
+  const s1 = Math.min(4, Math.max(0.4, Number(targetScale) || s0));
+  if (Math.abs(s1 - s0) < 0.0001) return;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const qx = (clientX - cx) / s0;
+  const qy = (clientY - cy) / s0;
+  applyLightboxZoom(s1, lightboxState.panX + qx * (s0 - s1), lightboxState.panY + qy * (s0 - s1));
+}
+
+function resetLightboxZoom() {
+  lightboxState.zoomDrag = null;
+  applyLightboxZoom(1, 0, 0);
+}
+
+function showLightboxAt(index) {
+  const lb = document.querySelector(".materials-lightbox");
+  if (!lb) return;
+  const images = lightboxImages();
+  if (!images.length) return;
+  const nextIndex = ((index % images.length) + images.length) % images.length;
+  const item = images[nextIndex];
+  lightboxState.index = nextIndex;
+  const img = lb.querySelector(".materials-lightbox-img");
+  img.src = item.thumb_url || item.image_url || "";
+  img.alt = item.title || "";
+  lb.querySelector(".materials-lightbox-caption").textContent = item.title || "";
+  lb.querySelector(".materials-lightbox-counter").textContent = `${nextIndex + 1} / ${images.length}`;
+  resetLightboxZoom();
+}
+
+function stepLightbox(delta) {
+  if (lightboxState.index < 0) return;
+  showLightboxAt(lightboxState.index + delta);
+}
+
 function bindLightboxEvents(lb) {
   lb.querySelector(".materials-lightbox-close").addEventListener("click", closeLightbox);
-  lb.addEventListener("click", (e) => {
-    if (e.target === lb) closeLightbox();
+  lb.querySelector(".materials-lightbox-nav.is-prev")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    stepLightbox(-1);
   });
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && lb.classList.contains("is-open")) closeLightbox();
+  lb.querySelector(".materials-lightbox-nav.is-next")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    stepLightbox(1);
+  });
+  lb.addEventListener("click", (event) => {
+    if (event.target === lb) closeLightbox();
+  });
+
+  const img = lb.querySelector(".materials-lightbox-img");
+  img.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    lightboxState.zoomDrag = {
+      startX: event.clientX,
+      startScale: lightboxState.scale || 1,
+    };
+  });
+  img.addEventListener("dragstart", (event) => event.preventDefault());
+  img.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    resetLightboxZoom();
+  });
+  document.addEventListener("mousemove", (event) => {
+    const drag = lightboxState.zoomDrag;
+    if (!drag) return;
+    const dx = event.clientX - drag.startX;
+    zoomLightboxAt(drag.startX, event.clientY, drag.startScale * Math.exp(dx / 320));
+  });
+  document.addEventListener("mouseup", () => {
+    lightboxState.zoomDrag = null;
+  });
+  img.addEventListener(
+    "wheel",
+    (event) => {
+      if ((lightboxState.scale || 1) <= 1.001) return;
+      event.preventDefault();
+      const step = event.deltaY;
+      if (event.shiftKey) applyLightboxZoom(lightboxState.scale, lightboxState.panX - step, lightboxState.panY);
+      else applyLightboxZoom(lightboxState.scale, lightboxState.panX, lightboxState.panY - step);
+    },
+    { passive: false }
+  );
+
+  window.addEventListener("keydown", (event) => {
+    if (!lb.classList.contains("is-open")) return;
+    if (event.key === "Escape") {
+      closeLightbox();
+      return;
+    }
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepLightbox(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepLightbox(1);
+    }
   });
 }
 
 function openLightbox(item) {
   ensureLightbox();
+  const images = lightboxImages();
+  let index = images.findIndex((entry) => getMaterialId(entry) === getMaterialId(item));
+  if (index < 0) index = 0;
   const lb = document.querySelector(".materials-lightbox");
-  const img = lb.querySelector(".materials-lightbox-img");
-  img.src = item.image_url || "";
-  img.alt = item.title || "";
-  lb.querySelector(".materials-lightbox-caption").textContent = item.title || "";
   lb.classList.add("is-open");
   document.body.classList.add("lightbox-open");
+  showLightboxAt(index);
 }
 
 function closeLightbox() {
@@ -1296,6 +1657,8 @@ function closeLightbox() {
   if (!lb) return;
   lb.classList.remove("is-open");
   document.body.classList.remove("lightbox-open");
+  resetLightboxZoom();
+  lightboxState.index = -1;
 }
 
 // ===================== Event Binding =====================
@@ -1335,6 +1698,35 @@ function bindEvents() {
     // 原文链接：由浏览器原生 <a> 处理，不走 JS
     if (event.target.closest(".materials-card-source-link")) return;
 
+    // 积累到审美积累
+    const aestheticButton = event.target.closest(".materials-aesthetic-btn");
+    if (aestheticButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      addMaterialToAesthetic(aestheticButton);
+      return;
+    }
+
+    // 点击 +N → 打开详情查看全部标签
+    const moreTag = event.target.closest(".materials-card-tag.is-more");
+    if (moreTag) {
+      event.preventDefault();
+      event.stopPropagation();
+      const moreCard = moreTag.closest(".materials-card");
+      const moreItem = moreCard ? findItemById(moreCard.dataset.materialId) : null;
+      if (moreItem) selectMaterial(moreItem);
+      return;
+    }
+
+    // 勾选框：多选，用于批量删除
+    const check = event.target.closest(".materials-card-check");
+    if (check) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleMaterialCheck(check.dataset.checkId);
+      return;
+    }
+
     const card = event.target.closest(".materials-card");
     if (!card) return;
     const id = card.dataset.materialId;
@@ -1360,13 +1752,34 @@ function bindEvents() {
   // Detail panel: preview button → use lightbox
   el.materialsDetailPreviewBtn.addEventListener("click", () => {
     const item = findItemById(materialsState.selectedId);
-    if (item && item.image_url) openLightbox(item);
+    if (item && (item.thumb_url || item.image_url)) openLightbox(item);
   });
 
   // Detail panel: resplit button → open main page image picker
   el.materialsDetailResplitBtn.addEventListener("click", () => {
     const item = findItemById(materialsState.selectedId);
     if (item) openResplit(item);
+  });
+
+  // Detail panel: delete → move to trash (30 days recoverable)
+  el.materialsDetailDeleteBtn.addEventListener("click", async () => {
+    const item = findItemById(materialsState.selectedId);
+    if (!item) return;
+    if (!window.confirm(`确定把《${item.title || "这条素材"}》移入回收站？30 天内可在收藏页的回收站恢复。`)) return;
+    el.materialsDetailDeleteBtn.disabled = true;
+    try {
+      const result = await requestJson("/api/materials/delete", {
+        method: "POST",
+        body: { page_id: item.id },
+      });
+      if (result && result.ok === false) throw new Error(result.error || "删除失败");
+      deselectMaterial();
+      await loadMaterials();
+    } catch (err) {
+      window.alert(err.message || "删除失败");
+    } finally {
+      el.materialsDetailDeleteBtn.disabled = false;
+    }
   });
 
   // Detail panel: deselect
@@ -1381,6 +1794,10 @@ function bindEvents() {
     loadMaterials();
   });
 
+  el.materialsBatchDeleteBtn?.addEventListener("click", deleteCheckedMaterials);
+  el.materialsTrashButton?.addEventListener("click", openTrash);
+  el.materialsAestheticButton?.addEventListener("click", () => window.open("/aesthetic.html", "_blank", "noopener,noreferrer"));
+
   // Open main page
   el.openMainButton.addEventListener("click", () => {
     window.open("/", "_blank", "noopener,noreferrer");
@@ -1388,9 +1805,186 @@ function bindEvents() {
 }
 
 // ===================== Init =====================
+function setupMaterialsAutoRefresh() {
+  try {
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel("xhs-materials");
+      channel.addEventListener("message", (event) => {
+        if (event.data && event.data.type === "materials-updated") loadMaterials();
+      });
+    }
+  } catch (error) {
+    // 忽略
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !materialsState.rawItems.length) return;
+    let stamp = 0;
+    try {
+      stamp = Number(window.localStorage.getItem("xhs.materialsUpdatedAt") || 0);
+    } catch (error) {
+      stamp = 0;
+    }
+    if (stamp > (materialsState.lastRefreshStamp || 0)) {
+      materialsState.lastRefreshStamp = stamp;
+      loadMaterials();
+    }
+  });
+  try {
+    materialsState.lastRefreshStamp = Number(window.localStorage.getItem("xhs.materialsUpdatedAt") || 0);
+  } catch (error) {
+    materialsState.lastRefreshStamp = 0;
+  }
+}
+
+
+// ------------------------------ 素材库分组（图片 / 视频）
+const MATERIALS_TAB_KEY = "materials.activeTab";
+
+function setMaterialsTab(tab, { persist = true } = {}) {
+  const isVideo = tab === "videos";
+  el.materialsTabImages?.classList.toggle("is-active", !isVideo);
+  el.materialsTabVideos?.classList.toggle("is-active", isVideo);
+  el.materialsTabImages?.setAttribute("aria-selected", String(!isVideo));
+  el.materialsTabVideos?.setAttribute("aria-selected", String(isVideo));
+  if (el.materialsImagesView) el.materialsImagesView.hidden = isVideo;
+  if (el.materialsVideosView) el.materialsVideosView.hidden = !isVideo;
+  if (el.materialsRightPanel) el.materialsRightPanel.style.display = isVideo ? "none" : "";
+  if (isVideo) loadVideoStoryboards();
+  if (persist) {
+    try {
+      localStorage.setItem(MATERIALS_TAB_KEY, tab);
+    } catch (error) {
+      // 忽略隐私模式下的存储失败
+    }
+  }
+}
+
+function bindMaterialsTabs() {
+  el.materialsTabImages?.addEventListener("click", () => setMaterialsTab("images"));
+  el.materialsTabVideos?.addEventListener("click", () => setMaterialsTab("videos"));
+  let saved = "images";
+  try {
+    saved = localStorage.getItem(MATERIALS_TAB_KEY) || "images";
+  } catch (error) {
+    saved = "images";
+  }
+  setMaterialsTab(saved === "videos" ? "videos" : "images", { persist: false });
+}
+
+// ------------------------------ 视频分镜素材
+function formatStoryboardDate(value) {
+  const date = new Date(Number(value) * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+async function loadVideoStoryboards() {
+  if (!el.materialsVideoGrid) return;
+  try {
+    const response = await fetch("/api/video-storyboards");
+    const data = await response.json();
+    const records = data.storyboards || [];
+    el.materialsVideosEmpty.hidden = records.length > 0;
+    el.materialsVideoGrid.innerHTML = records
+      .map(
+        (record) => `
+          <article class="materials-video-card" data-storyboard="${escapeAttr(record.note_key)}">
+            <img src="${escapeAttr(record.cover || "")}" alt="" loading="lazy" />
+            <div class="materials-video-body">
+              <strong>${escapeHtml(record.title || "视频分镜")}</strong>
+              <span>${(record.shots || []).length} 个镜头 · ${escapeHtml(formatStoryboardDate(record.created_at))}</span>
+            </div>
+            <div class="materials-video-actions">
+              <button class="materials-btn" type="button" data-storyboard-open="${escapeAttr(record.note_key)}">查看分镜</button>
+              <button class="materials-btn materials-btn-danger" type="button" data-storyboard-delete="${escapeAttr(record.note_key)}">删除</button>
+            </div>
+          </article>
+        `
+      )
+      .join("");
+  } catch (error) {
+    el.materialsVideosEmpty.hidden = false;
+  }
+}
+
+function ensureStoryboardViewer() {
+  let overlay = document.querySelector("#storyboardViewer");
+  if (overlay) return overlay;
+  overlay = document.createElement("div");
+  overlay.id = "storyboardViewer";
+  overlay.className = "storyboard-viewer-overlay";
+  overlay.innerHTML = `
+    <div class="storyboard-viewer-panel" role="dialog" aria-modal="true">
+      <header class="storyboard-viewer-head">
+        <strong id="storyboardViewerTitle">分镜</strong>
+        <button id="storyboardViewerClose" class="materials-btn" type="button">关闭</button>
+      </header>
+      <div id="storyboardViewerBody" class="storyboard-viewer-body"></div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  overlay.querySelector("#storyboardViewerClose").addEventListener("click", () => overlay.classList.remove("is-open"));
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) overlay.classList.remove("is-open");
+  });
+  return overlay;
+}
+
+function openStoryboardViewer(record) {
+  const overlay = ensureStoryboardViewer();
+  overlay.querySelector("#storyboardViewerTitle").textContent = `分镜 · ${record.title || ""}`;
+  const body = overlay.querySelector("#storyboardViewerBody");
+  const shots = (record.shots || []).slice().sort((a, b) => (a.shot?.index || 0) - (b.shot?.index || 0));
+  body.innerHTML = shots.length
+    ? shots
+        .map((item) => {
+          const shot = item.shot || {};
+          const note = shot.note ? `<p class="storyboard-viewer-note">${escapeHtml(shot.note)}</p>` : "";
+          return `
+            <article class="storyboard-viewer-row">
+              <img src="${escapeAttr(item.url)}" alt="" loading="lazy" />
+              <div>
+                <strong>#${shot.index} ${escapeHtml(shot.size || "")}${shot.angle ? " · " + escapeHtml(shot.angle) : ""}${shot.move ? " · " + escapeHtml(shot.move) : ""}</strong>
+                <span>${Number(item.seconds).toFixed(1)}s</span>
+                ${note}
+              </div>
+            </article>
+          `;
+        })
+        .join("")
+    : '<div class="materials-videos-empty">这条分镜还没有内容。</div>';
+  overlay.classList.add("is-open");
+}
+
+function bindVideoStoryboardEvents() {
+  el.materialsVideoGrid?.addEventListener("click", async (event) => {
+    const open = event.target.closest("[data-storyboard-open]");
+    if (open) {
+      const response = await fetch("/api/video-storyboards");
+      const data = await response.json();
+      const record = (data.storyboards || []).find((item) => item.note_key === open.dataset.storyboardOpen);
+      if (record) openStoryboardViewer(record);
+      return;
+    }
+    const remove = event.target.closest("[data-storyboard-delete]");
+    if (remove) {
+      if (!window.confirm("确定删除这条分镜素材？")) return;
+      await fetch("/api/video-storyboards/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ note_key: remove.dataset.storyboardDelete }),
+      });
+      loadVideoStoryboards();
+    }
+  });
+}
 materialsState.photoFolders = loadPhotoFolders();
 bindEvents();
+bindMaterialsTabs();
+bindVideoStoryboardEvents();
 initDragDrop();
 updateNavButtons();
 renderPhotoFolders();
+setupMaterialsAutoRefresh();
 loadMaterials();

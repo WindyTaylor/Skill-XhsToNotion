@@ -589,8 +589,26 @@ def clear_pending_cover_note():
     except FileNotFoundError:
         pass
 
+DOUYIN_HOST_HINTS = ("douyin.com", "iesdouyin.com")
+
+
+def detect_platform(url):
+    """按域名判断来源平台：douyin / xiaohongshu。"""
+    text = str(url or "").lower()
+    if any(hint in text for hint in DOUYIN_HOST_HINTS):
+        return "douyin"
+    return "xiaohongshu"
+
+
 def extract_note_id(url):
-    match = re.search(r'/(?:item|explore)/([a-zA-Z0-9]{24})', str(url or ""))
+    text = str(url or "")
+    if detect_platform(text) == "douyin":
+        try:
+            from douyin_extractor import extract_note_id as douyin_note_id
+            return douyin_note_id(text)
+        except ImportError:
+            return None
+    match = re.search(r'/(?:item|explore)/([a-zA-Z0-9]{24})', text)
     return match.group(1) if match else None
 
 def print_album_candidates(candidates, selected_album):
@@ -864,6 +882,53 @@ class NotionSaver:
             print(f"[WARN] 检查重复记录失败: {e}")
             return False
 
+    def database_property_names(self):
+        """读取并缓存内容库字段名，用于“字段存在才写入”的兼容逻辑。
+
+        Notion 2025-09-03 起数据库字段挂在 data source 上，旧版本则直接在
+        database.properties 里，这里两种都试一遍。
+        """
+        if getattr(self, "_property_names", None) is not None:
+            return self._property_names
+
+        names = set()
+        auth = {"Authorization": f"Bearer {self.notion_api_key}"}
+        try:
+            resp = requests.get(
+                f"https://api.notion.com/v1/databases/{self.notion_database_id}",
+                headers=dict(auth, **{"Notion-Version": self.notion_version}),
+                timeout=20, verify=False,
+            )
+            payload = resp.json() if resp.ok else {}
+            if payload.get("properties"):
+                names = set(payload["properties"].keys())
+            else:
+                sources = payload.get("data_sources") or []
+                for source in sources:
+                    source_id = source.get("id")
+                    if not source_id:
+                        continue
+                    got = requests.get(
+                        f"https://api.notion.com/v1/data_sources/{source_id}",
+                        headers=dict(auth, **{"Notion-Version": self.notion_version}),
+                        timeout=20, verify=False,
+                    )
+                    if got.ok:
+                        names |= set(got.json().get("properties", {}).keys())
+            if not names:
+                legacy = requests.get(
+                    f"https://api.notion.com/v1/databases/{self.notion_database_id}",
+                    headers=dict(auth, **{"Notion-Version": "2022-06-28"}),
+                    timeout=20, verify=False,
+                )
+                if legacy.ok:
+                    names = set(legacy.json().get("properties", {}).keys())
+        except Exception:
+            names = names or set()
+
+        self._property_names = names
+        return names
+
     def save_to_notion(self, data):
         """保存数据到Notion数据库"""
         headers = {
@@ -893,6 +958,11 @@ class NotionSaver:
                 }
             }
         }
+
+        # 作者主页（可选字段：库里存在才写）
+        author_url = str(data.get("author_url") or "").strip()
+        if author_url and "作者主页链接" in self.database_property_names():
+            page_data["properties"]["作者主页链接"] = {"url": author_url}
         
         # 添加简介
         if data.get("summary"):
@@ -924,6 +994,14 @@ class NotionSaver:
                 "name": "待阅读"
             }
         }
+
+        # 来源平台（可选字段：库里存在才写，兼容没有这个字段的旧库）
+        platform = data.get("platform")
+        if platform and "来源平台" in self.database_property_names():
+            platform_label = {"douyin": "抖音", "xiaohongshu": "小红书"}.get(platform, str(platform))
+            page_data["properties"]["来源平台"] = {
+                "select": {"name": platform_label}
+            }
         
         # 添加野生标签 (文本属性) 和彩色标签 (multi-select)
         tag_names = normalize_tag_list(data.get("tags"))
@@ -1296,7 +1374,25 @@ def _handle_create_album(args):
         sys.exit(1)
 
 
+def save_video_to_platform(data):
+    """视频笔记保存后，把视频下载进收藏平台（本地视频库）。"""
+    if not data.get("is_video"):
+        return
+    url = str(data.get("url") or "").strip()
+    if not url:
+        return
+    try:
+        from download_xhs_video import download_for_note
+
+        entry = download_for_note(url, title_hint=str(data.get("title") or ""))
+        size_mb = entry.get("size", 0) / 1024 / 1024
+        print(f"[OK] 视频已存入收藏平台：{entry.get('video_url')} ({size_mb:.1f} MB)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] 视频下载失败（不影响笔记保存）：{exc}")
+
+
 def finalize_and_save(data, auto_classify="none"):
+    data.setdefault("platform", detect_platform(data.get("url")))
     if data.get("cover_file"):
         cover_file = Path(str(data.get("cover_file")).strip()).expanduser()
         if not cover_file.exists() or not cover_file.is_file():
@@ -1348,6 +1444,7 @@ def finalize_and_save(data, auto_classify="none"):
             with open(Path(__file__).parent / "last_page_id.txt", "w", encoding="utf-8") as f:
                 f.write(duplicate_id)
             clear_pending_cover_note()
+            save_video_to_platform(data)
             return 0
 
     page_id = saver.save_to_notion(data)
@@ -1358,6 +1455,7 @@ def finalize_and_save(data, auto_classify="none"):
         if data.get("album_candidates"):
             write_album_candidates(page_id, data["album_candidates"], data.get("album"))
         clear_pending_cover_note()
+        save_video_to_platform(data)
         print_openclaw_reply(data)
         print("[OK] 处理完成!")
         return 0
@@ -1517,20 +1615,27 @@ def main():
     print("=" * 50)
     
     # 准备数据
+    platform = detect_platform(args.url)
     data = {
         "url": args.url,
         "title": args.title,
         "summary": args.summary,
+        "platform": platform,
     }
     
     # 如果缺少正文信息或封面，则调用提取器自动提取。
     # 卡片字段常常只有标题/简介/标签，没有封面；这种情况下也必须回源提取。
     # 如果已经提供本地封面文件，则不再因为缺少外链封面而回源。
     if not args.title or not args.summary or (not args.cover and not args.cover_file):
-        print(f"正在从链接自动提取内容: {args.url} ...")
+        platform_label = "抖音" if platform == "douyin" else "小红书"
+        print(f"正在从链接自动提取内容（{platform_label}）: {args.url} ...")
         try:
-            from local_extractor import XiaohongshuExtractor
-            extractor = XiaohongshuExtractor()
+            if platform == "douyin":
+                from douyin_extractor import DouyinExtractor
+                extractor = DouyinExtractor()
+            else:
+                from local_extractor import XiaohongshuExtractor
+                extractor = XiaohongshuExtractor()
             extracted = extractor.extract_from_url(args.url)
             
             if extracted.get('success'):
@@ -1541,12 +1646,16 @@ def main():
                 # 如果没有手动传入作者、标签、封面，则使用提取到的
                 if not args.author and extracted.get('author'):
                     args.author = extracted.get('author')
+                if extracted.get('author_url'):
+                    data["author_url"] = extracted.get('author_url')
                 if not args.tags and extracted.get('tags'):
                     args.tags = ",".join(extracted.get('tags'))
                 if not args.cover and extracted.get('cover_url'):
                     args.cover = extracted.get('cover_url')
                 if extracted.get('image_urls'):
                     data["image_urls"] = extracted.get('image_urls')
+                if extracted.get('is_video'):
+                    data["is_video"] = True
                 print("[OK] 提取成功！")
             else:
                 print("[WARN] 提取失败，将使用已提供的卡片字段或默认占位文本。")

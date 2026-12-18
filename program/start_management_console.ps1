@@ -39,13 +39,19 @@ function Start-ConsoleServer {
     return
   }
 
-  $python = (Get-Command python -ErrorAction SilentlyContinue)
-  if (-not $python) {
+  $VenvPython = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+  if (Test-Path -LiteralPath $VenvPython) {
+    $PythonPath = $VenvPython
+  } else {
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    $PythonPath = if ($python) { $python.Source } else { $null }
+  }
+  if (-not $PythonPath) {
     throw "python was not found. Install Python or add it to PATH."
   }
 
   Start-Process `
-    -FilePath $python.Source `
+    -FilePath $PythonPath `
     -ArgumentList @("manage_server.py", "--host", $HostName, "--port", "$Port") `
     -WorkingDirectory $ProgramDir `
     -WindowStyle Hidden `

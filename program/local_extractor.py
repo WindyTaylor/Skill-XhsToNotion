@@ -50,6 +50,7 @@ class XiaohongshuExtractor:
         result = {
             'title': '',
             'author': '',
+            'author_url': '',
             'tags': [],
             'content': '',
             'note_url': '',
@@ -132,6 +133,16 @@ class XiaohongshuExtractor:
                     user = note_data['user']
                     if 'nickname' in user:
                         result['author'] = user['nickname']
+                    user_id = str(
+                        user.get('userId')
+                        or user.get('user_id')
+                        or (user.get('userPage') or {}).get('userId')
+                        or ''
+                    ).strip()
+                    if user_id:
+                        result['author_url'] = (
+                            f"https://www.xiaohongshu.com/user/profile/{user_id}"
+                        )
                 
                 # 提取标签
                 if 'tagList' in note_data:
@@ -147,6 +158,7 @@ class XiaohongshuExtractor:
                 if 'desc' in note_data:
                     result['content'] = note_data['desc']
                 
+                result['is_video'] = bool(note_data.get('video'))
                 # 提取封面图（兼容视频和实况图）
                 # 小红书无论是视频还是图文，都会在 imageList 中提供静态的封面首图
                 if 'imageList' in note_data and note_data['imageList']:

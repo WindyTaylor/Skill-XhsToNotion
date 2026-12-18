@@ -1,4 +1,4 @@
-const STATIC_CACHE = "xhs-notion-console-v7";
+const STATIC_CACHE = "xhs-notion-console-v9";
 const STATIC_ASSETS = [
   "/",
   "/styles.css",

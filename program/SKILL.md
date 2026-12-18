@@ -12,6 +12,7 @@ metadata: {"clawdbot":{"emoji":"📱→📝","requires":{"env":["NOTION_API_KEY"
 ## 适用场景
 
 - 用户提供小红书链接，并要求保存到 Notion。
+- 用户提供抖音链接（`v.douyin.com` 短链或 `douyin.com/note|video` 完整链接），并要求保存到 Notion。CLI 会按域名自动识别平台。
 - 用户要求给最近保存的小红书笔记追加野生标签。
 - 用户要求把最近保存的小红书笔记更新到指定专辑。
 - 用户要求描述、补充、修改某个专辑的用途或收录范围，供后续 LLM 专辑推理参考。
@@ -52,6 +53,23 @@ python xiaohongshu_to_notion_cli.py `
 如果无法判断目标专辑，优先传入用户配置中的收件箱专辑，例如 `--album "未分类收件箱"` 或 `--album "待分类收件箱"`；不要在普通 skill 调用中使用 CLI 自动分类。
 
 `--auto-classify deepseek` 和 `--auto-classify keywords` 仅用于脱离 agent、直接运行 CLI 时的备用自动分类模式。使用 `--auto-classify deepseek` 时，CLI 才会额外调用 DeepSeek API 生成候选并默认保存到第 1 个候选。
+
+## 抖音链接
+
+同一个 CLI 也接受抖音链接，不需要额外参数，按域名自动分流：
+
+```powershell
+python xiaohongshu_to_notion_cli.py --url "https://v.douyin.com/xxxx/" --album "摄影构图"
+```
+
+实现方式与注意点：
+
+- 抖音分享页不返回静态数据（`iteminfo` 接口已空、`aweme/detail` 需要签名并 403），因此用**本地 headless 浏览器**（Windows 上的 Edge/Chrome）渲染后再解析 DOM。
+- 可用环境变量 `DOUYIN_BROWSER_PATH` 指定浏览器路径；找不到浏览器时会明确报错而不是静默失败。
+- 抓到的链接会收敛成 `https://www.douyin.com/note/<id>`（或 `/video/<id>`），查重仍按 19 位笔记 ID。
+- 来源平台写进 `来源平台` 字段（小红书 / 抖音）；字段不存在时自动跳过，不影响旧库。
+- **图文投稿目前只能拿到渲染时已加载的图片**（通常封面 + 少量图），拆图素材可能不全；视频投稿只有封面。
+- 若渲染后仍拿不到标题/正文（风控或需登录），按小红书同样的兜底处理：用 `--title`/`--summary`/`--cover` 手动补，缺封面则走暂存 + `--save-pending-cover`。
 
 ## QQ 卡片链接规则
 
