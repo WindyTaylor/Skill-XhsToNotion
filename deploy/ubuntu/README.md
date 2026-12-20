@@ -22,6 +22,8 @@ Do not copy local `program/config.json` into source control. If you need to migr
 
 ## Deploy
 
+Use `main` for a stable installation. For the maintainer's OpenClaw validation server, replace `--branch main` with `--branch develop`. For an existing checkout, follow the [update instructions](../../doc/AI_INIT.md#分支选择与更新).
+
 ```bash
 # 1. Create service user and directories.
 sudo useradd --system --home /opt/xhs-notion --shell /usr/sbin/nologin xhsnotion
@@ -29,7 +31,7 @@ sudo mkdir -p /opt/xhs-notion /etc/xhs-notion
 
 # 2. Copy or clone this repository into /opt/xhs-notion.
 # Example with git:
-sudo git clone <repo-url> /opt/xhs-notion
+sudo git clone --branch main <repo-url> /opt/xhs-notion
 
 # If /opt/xhs-notion already exists, copy the project contents into it instead.
 

@@ -4,6 +4,12 @@ A Python CLI and Codex/OpenClaw skill for saving Xiaohongshu notes into a Notion
 
 The active implementation lives in `program` as a Python CLI and Codex/OpenClaw skill.
 
+## Branches and releases
+
+Use [`main`](https://github.com/WindyTaylor/Skill-XhsToNotion/tree/main) for stable public installations and upgrades. Use [`develop`](https://github.com/WindyTaylor/Skill-XhsToNotion/tree/develop) for routine development, fixes, AI-assisted maintenance, and the maintainer's OpenClaw server.
+
+Run automated tests and verify the same revision on the server. Merge `develop` into `main` only when the maintainer decides to release a stable revision. For AI maintenance, read [AGENTS.md](AGENTS.md) and the [update instructions](doc/AI_INIT.md#分支选择与更新).
+
 ## Features
 
 - Extract note metadata from Xiaohongshu URLs.
@@ -34,6 +40,7 @@ The active implementation lives in `program` as a Python CLI and Codex/OpenClaw 
 │   ├── web/                          # Embedded management console frontend
 │   └── README.md                     # Detailed Chinese documentation
 ├── doc/                              # AI initialization, Notion setup, and current feature handoff docs
+├── AGENTS.md                         # AI maintenance and branch policy
 └── agent.md                          # Collaboration notes
 ```
 
@@ -60,8 +67,8 @@ python -m pip install -r requirements-dev.txt
 ## Quick Start
 
 ```powershell
-git clone <repo-url>
-cd 20260705-xhs-to-notion
+git clone --branch main <repo-url> Skill-XhsToNotion
+cd Skill-XhsToNotion
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
