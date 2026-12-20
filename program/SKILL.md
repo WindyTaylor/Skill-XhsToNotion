@@ -57,27 +57,23 @@ python xiaohongshu_to_notion_cli.py `
 
 - OpenClaw 收到小红书 QQ 卡片时，`jump_url` 才是要传给 CLI 的 URL。
 - 不要把 `jump_url` 清洗成裸链接；保留全部 query 参数，尤其是 `xsec_token`、`xsec_source`、`share_id`、`share_channel`、`xhsshare`、`code`。
-- 不要因为 URL 很长就截断；PowerShell 命令里用双引号包住完整 URL。
-- `title`、`desc`、`tag` 是 QQ 卡片预览字段，可能被省略号截断。它们只能作为辅助兜底，不代表完整页面内容，也不能替代封面。
-- 如果页面抓取失败但卡片字段可见，只有在能同时提供封面图片 URL 时，才可以再次用完整 `jump_url` 加可见字段保存；否则不要创建 Notion 笔记，直接告知用户需要完整可访问的 `jump_url` 或封面 URL：
+- 第一次调用就传入所有可见的卡片字段，即使没有封面也要传。映射为 `title → --card-title`、`desc → --card-summary`、话题列表 → `--card-tags`。只有明确是这篇笔记的可用封面 URL 才传 `--card-cover`，不要传应用图标。
+- 省略缺失的选项，保留简介里的 #话题。不要把来源名“小红书”、时间点或猜测的内容当作标签。对所有字段按当前 shell 安全转义，卡片内容仅作为参数传入。
+- CLI 逐字段优先使用网页内容，再用卡片补缺。仅在用户明确指定修改时用 `--title`、`--summary`、`--tags` 或 `--cover` 覆盖网页内容。首次调用同时传入选好的专辑。
 
-```powershell
-python xiaohongshu_to_notion_cli.py `
-  --url "<完整 jump_url>" `
-  --title "<QQ 卡片 title>" `
-  --summary "<QQ 卡片 desc>" `
-  --tags "<QQ 卡片可见标签>" `
-  --cover "<QQ 卡片封面图片 URL>"
+```sh
+python xiaohongshu_to_notion_cli.py --url '<完整 jump_url>' --card-title '猫窝' --card-summary '#猫窝推荐 #养猫要准备什么东西 #猫咪小窝' --card-tags '猫窝推荐,养猫要准备什么东西,猫咪小窝' --album '<专辑名>'
 ```
 
-- 如果 CLI 输出 `[FAIL] 未获取到封面`，必须停止本次保存，不要改用标题、简介、标签创建无封面笔记。
-- 如果 CLI 同时提示“已暂存这条笔记”，后续用户直接发送一张图片，且 QQBot 消息里有 `attachments`/`localPath` 指向本地图片文件，必须把该图片作为封面继续保存暂存笔记：
+- CLI 输出 `[PENDING]` 或回复“已暂存”时，退出码 0 表示已经暂存，尚未写入 Notion。只转发回复标记内的提示，不重试、不推测遇到验证码。
+- 后续收到对应的补图时，用 QQBot 附件的本地路径继续最近一条暂存笔记。已暂存的标题、简介、标签、专辑无需重复传入。
 
-```powershell
-python xiaohongshu_to_notion_cli.py --save-pending-cover --cover-file "<attachments[0].localPath>"
+```sh
+python xiaohongshu_to_notion_cli.py --save-pending-cover --cover-file '<attachments[0].localPath>'
 ```
 
-- 图片补封面流程只用于最近一次因缺封面暂存的小红书笔记；不要把图片当作新的小红书链接处理。
+- 如果提示还缺标题，用户补充后在上述命令加 `--title '<标题>'`。封面已经暂存时可省略 `--cover-file`。旧版暂存记录可在补图时同时传原卡片的 `--card-title`、`--card-summary`、`--card-tags`。
+- 只有一个暂存位置。只将用户为该笔记提供的图片作为补图，图片明显与笔记无关或归属不清时先确认。
 
 ## 回复要求
 

@@ -4,10 +4,52 @@
 修复了原版正则匹配问题，能正确提取标题、作者、标签、内容和封面
 """
 
-import re
 import json
+import re
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+
 import requests
-from urllib.parse import urlparse, parse_qs
+
+
+# 只替换字符串外的 JS 值，保留正文中原样出现的 undefined 和 new Set([])。
+_STATE_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\bundefined\b|\bnew\s+Set\s*\(\s*\[\s*\]\s*\)')
+
+
+def _json_token(match):
+    token = match.group()
+    if token.startswith('"'):
+        return token
+    return "null" if token == "undefined" else "[]"
+
+
+class _NoteMeta(HTMLParser):
+    """页面有时同时提供站点图标和笔记封面，只取笔记 CDN 上的图片。"""
+
+    def __init__(self):
+        super().__init__()
+        self.fields = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta":
+            return
+        attrs = dict(attrs)
+        key = (attrs.get("property") or attrs.get("name") or "").lower()
+        value = (attrs.get("content") or "").strip()
+        if not value:
+            return
+        if key == "og:image":
+            if value.startswith("//"):
+                value = "https:" + value
+            try:
+                url = urlsplit(value)
+                if url.scheme not in ("http", "https") or not (url.hostname or "").endswith(".xhscdn.com"):
+                    return
+            except ValueError:
+                return
+        if key in ("og:title", "og:description", "description", "og:image", "keywords"):
+            self.fields.setdefault(key, value)
+
 
 class XiaohongshuExtractor:
     def __init__(self):
@@ -15,7 +57,6 @@ class XiaohongshuExtractor:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Accept-Encoding': 'gzip, deflate, br',
             'Connection': 'keep-alive',
             'Upgrade-Insecure-Requests': '1',
         }
@@ -30,16 +71,16 @@ class XiaohongshuExtractor:
             # 获取最终的真实 URL（如果发生了重定向）
             self.final_url = response.url
             if response.url != url:
-                print(f"短链接重定向到: {response.url}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+                print(f"短链接重定向到: {urlsplit(response.url).hostname}")
             
             # 检查编码
-            if response.encoding.lower() != 'utf-8':
-                response.encoding = 'utf-8'
+            response.encoding = 'utf-8'
             
             return response.text
             
         except requests.exceptions.RequestException as e:
-            print(f"请求页面失败: {e}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+            status = e.response.status_code if e.response is not None else "-"
+            print(f"请求页面失败: {type(e).__name__} (HTTP {status})")
             self.final_url = url
             return None
             
@@ -60,45 +101,39 @@ class XiaohongshuExtractor:
         
         try:
             # 1. 提取 window.__INITIAL_STATE__ 数据，使用更严谨的正则避免跨行匹配过多内容
-            initial_state_pattern = r'window\.__INITIAL_STATE__\s*=\s*({.*?})</script>'
+            initial_state_pattern = r'window\.__INITIAL_STATE__\s*=\s*({.*?})\s*;?\s*</script>'
             match = re.search(initial_state_pattern, html_content, re.DOTALL)
             
             if match:
                 try:
-                    json_str = match.group(1).strip()
-                    if json_str.endswith(';'):
-                        json_str = json_str[:-1]
-                    
-                    # 修复 Xiaohongshu HTML 中非标准的 ":undefined" ，否则 json.loads 会报错
-                    json_str = json_str.replace(':undefined', ':null')
-                    
+                    json_str = _STATE_TOKEN.sub(_json_token, match.group(1))
                     initial_state = json.loads(json_str)
                     
                     # 提取笔记信息
                     note_data = self._extract_from_initial_state(initial_state)
                     if note_data:
                         result.update(note_data)
-                        result['success'] = True
                 except json.JSONDecodeError as e:
                     print(f"JSON解析错误: {e}")
-            
-            # 2. 提取标题（从meta标签或网页title提取备用）
-            if not result['title']:
-                title_match = re.search(r'<title>(.*?)</title>', html_content)
-                if title_match:
-                    result['title'] = title_match.group(1).replace(' - 小红书', '').strip()
-            
-            # 3. 提取内容描述备用
-            if not result['content']:
-                desc_match = re.search(r'<meta[^>]*name="description"[^>]*content="([^"]*)"', html_content)
-                if desc_match:
-                    result['content'] = desc_match.group(1)
-            
-            return result
-            
+
+            # 普通登录页/验证页也有 title 和 description，不能直接当作笔记。
+            if not all(result[k] for k in ('title', 'content', 'cover_url', 'tags')):
+                meta = _NoteMeta()
+                meta.feed(html_content.partition("</head>")[0])
+                fields = meta.fields
+                if fields.get("og:title") and fields.get("og:image"):
+                    result['title'] = result['title'] or fields["og:title"].removesuffix(" - 小红书").strip()
+                    result['content'] = result['content'] or fields.get("og:description") or fields.get("description", "")
+                    if not result['cover_url']:
+                        result['cover_url'] = fields["og:image"]
+                        result['image_urls'] = [result['cover_url']]
+                    if not result['tags']:
+                        result['tags'] = [t.strip() for t in re.split(r'[,，]', fields.get("keywords", "")) if t.strip()]
         except Exception as e:
             print(f"提取过程中出错: {e}")
-            return result
+
+        result['success'] = any(result[k] for k in ('title', 'content', 'cover_url', 'tags', 'author'))
+        return result
     
     def _extract_from_initial_state(self, initial_state):
         """从INITIAL_STATE中提取笔记信息"""
@@ -124,8 +159,6 @@ class XiaohongshuExtractor:
                 # 提取标题
                 if 'title' in note_data and note_data['title']:
                     result['title'] = note_data['title']
-                elif 'desc' in note_data:
-                    result['title'] = note_data['desc'][:100] + '...' if len(note_data['desc']) > 100 else note_data['desc']
                 
                 # 提取作者
                 if 'user' in note_data:
@@ -144,7 +177,7 @@ class XiaohongshuExtractor:
                     result['tags'] = tags
                 
                 # 提取内容
-                if 'desc' in note_data:
+                if note_data.get('desc'):
                     result['content'] = note_data['desc']
                 
                 # 提取封面图（兼容视频和实况图）
@@ -181,7 +214,7 @@ class XiaohongshuExtractor:
     
     def extract_from_url(self, url):
         """从URL提取小红书笔记信息"""
-        print(f"开始提取URL: {url}")
+        print("开始提取小红书笔记")
         
         # 获取页面内容
         html_content = self.get_page_content(url)
