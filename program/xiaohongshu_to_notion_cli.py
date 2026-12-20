@@ -570,7 +570,7 @@ def read_album_candidates():
 
 def write_pending_cover_note(data, note_id=""):
     payload = {
-        "version": 1,
+        "version": 2,
         "note_id": note_id,
         "data": data,
     }
@@ -583,7 +583,14 @@ def read_pending_cover_note():
     with open(PENDING_COVER_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def clear_pending_cover_note():
+def clear_pending_cover_note(saved_url=None):
+    if saved_url:
+        pending = read_pending_cover_note()
+        if not pending:
+            return
+        same_note = pending.get("note_id") and pending["note_id"] == extract_note_id(saved_url)
+        if not same_note and pending["data"].get("url") != saved_url:
+            return
     try:
         PENDING_COVER_FILE.unlink()
     except FileNotFoundError:
@@ -625,9 +632,9 @@ def print_openclaw_reply(data, existing=False):
 
     print("OPENCLAW_REPLY_START")
     print("已保存到 Notion ✅" if not existing else "已存在于 Notion，已更新最近记录 ✅")
-    print(f"标题：{title}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
-    print(f"作者：{author}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
-    print(f"标签：{tags}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+    print(f"标题：{title}")
+    print(f"作者：{author}")
+    print(f"标签：{tags}")
     if candidates and candidates[0]["name"] == album:
         print(f"专辑：{album}（已自动保存到候选 1）".encode('gbk', 'ignore').decode('gbk', 'ignore'))
     else:
@@ -1007,7 +1014,7 @@ class NotionSaver:
                     # 显示保存的属性
                     print("保存的属性:")
                     print(f"   标题: {data.get('title', '')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
-                    print(f"   链接: {data.get('url', '')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+                    print(f"   链接: {data.get('url', '').split('?')[0]}")
                     print(f"   简介: {data.get('summary', '')[:50]}...".encode('gbk', 'ignore').decode('gbk', 'ignore'))
                     if data.get('author'):
                         print(f"   作者: {data.get('author', '')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
@@ -1296,6 +1303,84 @@ def _handle_create_album(args):
         sys.exit(1)
 
 
+def card_tags(tags, summary):
+    """QQ 有时只在简介里提供话题。忽略视频时间点及被截断的话题。"""
+    topics = re.findall(r"[#＃]([^#＃\s,，、;；。!?！？]+)", summary or "")
+    names = re.split(r"[,，、;；\n#＃]+", tags or "") + topics
+    cleaned = []
+    for name in names:
+        name = name.strip().removesuffix("[话题]")
+        if not name or name.endswith(("...", "…")) or re.match(r"^\d{1,2}[:：]\d{2}", name):
+            continue
+        cleaned.append(name)
+    return normalize_tag_list(cleaned)
+
+
+def merge_note_fields(args, data):
+    """手动指定的值优先，其次是已提取或暂存的值，最后才使用卡片预览。"""
+    title = (args.title or "").strip() or (data.get("title") or "").strip()
+    summary = (args.summary or "").strip() or (data.get("summary") or "").strip()
+    data["title"] = title or (args.card_title or "").strip()
+    data["summary"] = summary or (args.card_summary or "").strip()
+    tags = normalize_tag_list(args.tags or data.get("tags")) or card_tags(args.card_tags, args.card_summary or args.summary)
+    if tags:
+        data["tags"] = ",".join(tags)
+    if args.author:
+        data["author"] = args.author
+    if args.album:
+        data["album"] = args.album
+    if args.cover_file:
+        data["cover_file"] = args.cover_file
+        data.pop("cover", None)
+    elif not data.get("cover_file"):
+        cover = args.cover or data.get("cover") or args.card_cover
+        if cover:
+            data["cover"] = cover
+
+
+def prepare_note(args):
+    data = {"url": args.url}
+    extracted = {}
+    if not args.title or not args.summary or not (args.cover or args.cover_file):
+        try:
+            from local_extractor import XiaohongshuExtractor
+            extracted = XiaohongshuExtractor().extract_from_url(args.url)
+        except (ImportError, requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
+            print(f"[WARN] 网页提取异常 ({type(exc).__name__})")
+        if extracted.get("success"):
+            data["url"] = extracted.get("note_url") or args.url
+            data["title"] = extracted.get("title")
+            data["summary"] = extracted.get("content")
+            data["cover"] = extracted.get("cover_url")
+            for key in ("author", "tags", "image_urls"):
+                if extracted.get(key):
+                    data[key] = extracted[key]
+        else:
+            print("[WARN] 未能从网页提取笔记，改用已提供的字段。")
+    merge_note_fields(args, data)
+    if not data["title"] and extracted.get("success") and extracted.get("content"):
+        data["title"] = extracted["content"].strip()[:100]
+    return data
+
+
+def save_or_wait(data, auto_classify):
+    missing = []
+    if not data.get("title"):
+        missing.append("笔记标题")
+    if not (data.get("cover") or data.get("cover_file")):
+        missing.append("封面图片")
+    if not missing:
+        return finalize_and_save(data, auto_classify=auto_classify)
+
+    write_pending_cover_note(data, note_id=extract_note_id(data["url"]) or "")
+    print("[PENDING] 已暂存，等待补充信息。")
+    print("OPENCLAW_REPLY_START")
+    label = f"《{data['title']}》" if data.get("title") else "这条笔记"
+    print(f"已暂存{label}，尚未写入 Notion。请补发{'和'.join(missing)}，我会继续保存。")
+    print("OPENCLAW_REPLY_END")
+    return 0
+
+
 def finalize_and_save(data, auto_classify="none"):
     if data.get("cover_file"):
         cover_file = Path(str(data.get("cover_file")).strip()).expanduser()
@@ -1313,14 +1398,14 @@ def finalize_and_save(data, auto_classify="none"):
             data["album"] = album_candidates[0]["name"]
 
     print(f"标题: {data.get('title')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
-    print(f"链接: {data.get('url')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+    print(f"链接: {data.get('url', '').split('?')[0]}")
     print(f"简介: {data.get('summary')[:50]}...".encode('gbk', 'ignore').decode('gbk', 'ignore'))
     if data.get("author"):
         print(f"作者: {data.get('author')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
     if data.get("tags"):
         print(f"标签: {data.get('tags')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
     if data.get("cover"):
-        print(f"封面: {data.get('cover')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
+        print(f"封面: {data['cover'].split('?')[0]}")
     if data.get("cover_file"):
         print(f"本地封面: {data.get('cover_file')}".encode('gbk', 'ignore').decode('gbk', 'ignore'))
     if data.get("album"):
@@ -1347,7 +1432,7 @@ def finalize_and_save(data, auto_classify="none"):
             print_openclaw_reply(data, existing=True)
             with open(Path(__file__).parent / "last_page_id.txt", "w", encoding="utf-8") as f:
                 f.write(duplicate_id)
-            clear_pending_cover_note()
+            clear_pending_cover_note(data["url"])
             return 0
 
     page_id = saver.save_to_notion(data)
@@ -1357,7 +1442,7 @@ def finalize_and_save(data, auto_classify="none"):
             f.write(page_id)
         if data.get("album_candidates"):
             write_album_candidates(page_id, data["album_candidates"], data.get("album"))
-        clear_pending_cover_note()
+        clear_pending_cover_note(data["url"])
         print_openclaw_reply(data)
         print("[OK] 处理完成!")
         return 0
@@ -1373,6 +1458,10 @@ def main():
     parser.add_argument('--summary', help='笔记简介 (如果未提供，将自动从URL提取)')
     parser.add_argument('--author', help='作者')
     parser.add_argument('--tags', help='标签（逗号分隔）')
+    parser.add_argument('--card-title', help='QQ 卡片标题，仅在网页缺少标题时使用')
+    parser.add_argument('--card-summary', help='QQ 卡片简介，可从中提取 #话题')
+    parser.add_argument('--card-tags', help='QQ 卡片可见话题，逗号分隔')
+    parser.add_argument('--card-cover', help='QQ 卡片封面 URL，仅在网页缺少封面时使用')
     parser.add_argument('--cover', help='封面图片URL')
     parser.add_argument('--cover-file', help='本地封面图片文件路径，用于 OpenClaw 图片消息补封面')
     parser.add_argument('--save-pending-cover', action='store_true',
@@ -1420,18 +1509,22 @@ def main():
         sys.exit(0)
 
     if args.save_pending_cover:
-        if not args.cover_file:
-            print("[FAIL] 缺少 --cover-file，无法补封面保存。")
-            sys.exit(1)
         pending = read_pending_cover_note()
         if not pending or not pending.get("data"):
             print("[FAIL] 没有待补封面的笔记。请先发送小红书卡片，等系统提示缺封面后再发送图片。")
             sys.exit(1)
         data = pending["data"]
-        data["cover_file"] = args.cover_file
-        data.pop("cover", None)
-        print("正在用本地图片补封面并保存暂存笔记...")
-        sys.exit(finalize_and_save(data, auto_classify=args.auto_classify))
+        if not (args.cover_file or args.cover or args.card_cover or args.title or args.card_title):
+            print("[FAIL] 请用 --cover-file 补充封面，或用 --title 补充标题。")
+            sys.exit(1)
+        # 兼容旧版已经暂存的提取失败记录。
+        if pending.get("version", 1) == 1:
+            if data.get("title") in {"小红书笔记提取失败", "小红书笔记", "未命名笔记"}:
+                data.pop("title")
+            if data.get("summary") in {"无法提取内容", "无内容", "无简介"}:
+                data.pop("summary")
+        merge_note_fields(args, data)
+        sys.exit(save_or_wait(data, args.auto_classify))
 
     # 如果是追加标签的指令
     if args.append_tags:
@@ -1516,77 +1609,7 @@ def main():
     print("小红书转Notion保存工具")
     print("=" * 50)
     
-    # 准备数据
-    data = {
-        "url": args.url,
-        "title": args.title,
-        "summary": args.summary,
-    }
-    
-    # 如果缺少正文信息或封面，则调用提取器自动提取。
-    # 卡片字段常常只有标题/简介/标签，没有封面；这种情况下也必须回源提取。
-    # 如果已经提供本地封面文件，则不再因为缺少外链封面而回源。
-    if not args.title or not args.summary or (not args.cover and not args.cover_file):
-        print(f"正在从链接自动提取内容: {args.url} ...")
-        try:
-            from local_extractor import XiaohongshuExtractor
-            extractor = XiaohongshuExtractor()
-            extracted = extractor.extract_from_url(args.url)
-            
-            if extracted.get('success'):
-                data["url"] = extracted.get('note_url', args.url)
-                data["title"] = args.title or extracted.get('title') or '未命名笔记'
-                data["summary"] = args.summary or extracted.get('content') or '无简介'
-                
-                # 如果没有手动传入作者、标签、封面，则使用提取到的
-                if not args.author and extracted.get('author'):
-                    args.author = extracted.get('author')
-                if not args.tags and extracted.get('tags'):
-                    args.tags = ",".join(extracted.get('tags'))
-                if not args.cover and extracted.get('cover_url'):
-                    args.cover = extracted.get('cover_url')
-                if extracted.get('image_urls'):
-                    data["image_urls"] = extracted.get('image_urls')
-                print("[OK] 提取成功！")
-            else:
-                print("[WARN] 提取失败，将使用已提供的卡片字段或默认占位文本。")
-                data["title"] = args.title or "小红书笔记提取失败"
-                data["summary"] = args.summary or "无法提取内容"
-        except ImportError as e:
-            print(f"[FAIL] 找不到 xhs_content_extractor 模块，提取失败！({e})")
-            data["title"] = args.title or "小红书笔记"
-            data["summary"] = args.summary or "无内容"
-    else:
-        data["title"] = args.title
-        data["summary"] = args.summary
-        
-    if args.author:
-        data["author"] = args.author
-    
-    if args.tags:
-        data["tags"] = args.tags
-        
-    if args.cover:
-        data["cover"] = args.cover
-    if args.cover_file:
-        data["cover_file"] = args.cover_file
-
-    if not data.get("cover") and not data.get("cover_file"):
-        note_id = extract_note_id(data.get("url", ""))
-        write_pending_cover_note(data, note_id=note_id or "")
-        print("[FAIL] 未获取到封面，已停止保存，避免创建无封面的 Notion 笔记。")
-        print("已暂存这条笔记。请提供完整可访问的小红书 jump_url，或发送一张封面图片给 OpenClaw 后用 --save-pending-cover 补存。")
-        print("提示：QQ 卡片链接不要删减 xsec_token、xhsshare、share_id、share_channel、code 等 query 参数。")
-        print("OPENCLAW_REPLY_START")
-        print("这条笔记被小红书验证码/权限页拦住，封面没抓到，所以没有创建 Notion 页面。")
-        print("我已经暂存这条笔记的信息。请直接把封面图片发给我，我会把这张图片上传为 Notion 封面并继续保存。")
-        print("OPENCLAW_REPLY_END")
-        sys.exit(1)
-
-    if args.album:
-        data["album"] = args.album
-
-    sys.exit(finalize_and_save(data, auto_classify=args.auto_classify))
+    sys.exit(save_or_wait(prepare_note(args), args.auto_classify))
 
 if __name__ == "__main__":
     main()

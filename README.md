@@ -309,10 +309,13 @@ powershell -ExecutionPolicy Bypass -File program/install_console_protocol.ps1
 - `share_channel`
 - `xhsshare`
 
-QQ 卡片里的 `title`、`desc`、`tag` 可能被截断，只能作为页面抓取失败时的兜底信息。优先让 CLI 使用完整 URL 抓取页面内容。
+首次调用就把卡片标题、简介和可见话题分别传给 `--card-title`、`--card-summary`、`--card-tags`，有笔记封面链接时可加 `--card-cover`。CLI 优先使用网页字段，缺失时再使用卡片值。简介中的 #话题也会作为备用标签。
+
+`[PENDING]` 表示已暂存且尚未写入 Notion，退出码为 0。补图使用 `--save-pending-cover --cover-file "<本地图片路径>"`。详见 [QQ 卡片链接规则](program/SKILL.md#qq-卡片链接规则)。
 
 ## 输出和状态文件
 
+- `program/pending_cover_note.json`：最近一条待补充的笔记，包含完整分享链接，勿公开或提交。
 - `program/last_page_id.txt`：记录最近一次保存或查重命中的 Notion 页面 ID，供追加标签和更新专辑使用。
 - `program/last_album_candidates.json`：本地记录最近一次自动分类生成的专辑候选，供数字改选专辑使用，不提交。
 - `program/album_map.json`：本地专辑名到 Notion Relation page id 的映射，不提交；仓库保留 `program/album_map.example.json`。

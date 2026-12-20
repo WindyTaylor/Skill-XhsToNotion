@@ -173,7 +173,15 @@ NOTION_MATERIAL_DATA_SOURCE_ID=
 python program/xiaohongshu_to_notion_cli.py --url "https://www.xiaohongshu.com/explore/..."
 ```
 
-带手动字段保存：
+QQ 卡片在第一次调用时传入预览字段，网页提取缺失的内容由卡片补齐。卡片没有独立标签时可从简介里的 #话题提取。封面链接可选，用 `--card-cover` 传入。
+
+```sh
+python program/xiaohongshu_to_notion_cli.py --url '<完整 jump_url>' --card-title '猫窝' --card-summary '#猫窝推荐 #猫咪小窝' --card-tags '猫窝推荐,猫咪小窝' --album '<专辑名>'
+```
+
+收到 `[PENDING]` 时只暂存最近一条笔记，退出码 0，未写入 Notion。补图时运行 `python program/xiaohongshu_to_notion_cli.py --save-pending-cover --cover-file "<图片路径>"`。如果缺标题，可同时传入 `--title`。
+
+手动字段优先于网页和卡片。带手动字段保存：
 
 ```powershell
 python program/xiaohongshu_to_notion_cli.py `

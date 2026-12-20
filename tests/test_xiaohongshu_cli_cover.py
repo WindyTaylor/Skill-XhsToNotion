@@ -1,8 +1,11 @@
+import io
+import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 PROGRAM_DIR = Path(__file__).resolve().parents[1] / "program"
@@ -10,6 +13,7 @@ sys.path.insert(0, str(PROGRAM_DIR))
 
 import xiaohongshu_to_notion_cli as cli  # noqa: E402
 from cover_assets import CoverAssetStore  # noqa: E402
+from local_extractor import XiaohongshuExtractor  # noqa: E402
 
 
 class FakeResponse:
@@ -45,6 +49,146 @@ def make_saver():
     saver.persist_cover_for_page = lambda page_id, cover_url: None
     saver.persist_images_for_page = lambda page_id, image_urls: []
     return saver
+
+
+class ExtractorTests(unittest.TestCase):
+    def test_parse_set_and_undefined_but_leave_quoted_content_intact(self):
+        html = """
+        <script>window.__INITIAL_STATE__ = {
+          "note":{"noteDetailMap":{"id":{"note":{
+            "title":"猫窝","desc":"示例:undefined 和 new Set([])",
+            "user":{"nickname":"作者"},"tagList":[{"name":"猫窝推荐"}],
+            "imageList":[{"urlDefault":"https://img.xhscdn.com/a.jpg"}]
+          }}}},
+          "other": undefined,"pendingNoteIds":new Set([])
+        }; </script>
+        """
+        result = XiaohongshuExtractor().extract_from_html(html)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["title"], "猫窝")
+        self.assertEqual(result["content"], "示例:undefined 和 new Set([])")
+        self.assertEqual(result["tags"], ["猫窝推荐"])
+        self.assertEqual(result["author"], "作者")
+        self.assertEqual(result["cover_url"], "https://img.xhscdn.com/a.jpg")
+
+    def test_note_meta_fallback_ignores_app_icon_and_verification_page(self):
+        html = """
+        <meta property="og:image" content="//picasso-static.xiaohongshu.com/icon.png">
+        <meta content="猫窝 - 小红书" property="og:title">
+        <meta name="description" content="A &amp; B">
+        <meta property="og:image" content="//img.xhscdn.com/a.jpg">
+        <meta name="keywords" content="猫咪, 猫窝">
+        <script>window.__INITIAL_STATE__={"unknown":foo()}</script>
+        """
+        extractor = XiaohongshuExtractor()
+        result = extractor.extract_from_html(html)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["title"], "猫窝")
+        self.assertEqual(result["content"], "A & B")
+        self.assertEqual(result["tags"], ["猫咪", "猫窝"])
+        self.assertEqual(result["cover_url"], "https://img.xhscdn.com/a.jpg")
+        blocked = extractor.extract_from_html('<title>安全验证</title><meta name="description" content="登录">')
+        self.assertFalse(blocked["success"])
+
+
+class CardFallbackTests(unittest.TestCase):
+    url = "https://www.xiaohongshu.com/explore/" + "a" * 24 + "?xsec_token=secret&xsec_source=app_share"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.image = root / "cover.jpg"
+        self.image.touch()
+        for name, path in (("PENDING_COVER_FILE", root / "pending.json"), ("__file__", str(root / "cli.py"))):
+            p = patch.object(cli, name, path)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_cli(self, *args, code=0):
+        with patch.object(sys, "argv", ["cli", *args]), redirect_stdout(io.StringIO()) as log:
+            with self.assertRaises(SystemExit) as exit_info:
+                cli.main()
+        self.assertEqual(exit_info.exception.code, code, log.getvalue())
+        return log.getvalue()
+
+    def test_failed_fetch_then_local_cover_preserves_card_in_notion_payload(self):
+        summary = "适合冬天 #猫窝推荐 #猫咪小窝[话题]# #00:06 #截断…"
+        saver = make_saver()
+        saver.check_duplicate = Mock(return_value=None)
+        saver.persist_cover_file_for_page = Mock()
+        session = FakeSession([FakeResponse(200, {"id": "page"})])
+        with (
+            patch.object(XiaohongshuExtractor, "get_page_content", return_value=None) as fetch,
+            patch.object(cli, "NotionSaver", return_value=saver) as factory,
+            patch.object(cli, "resolve_album", return_value=("宠物", "album")),
+            patch("requests.Session", return_value=session),
+        ):
+            log = self.run_cli("--url", self.url, "--card-title", "猫窝", "--card-summary", summary,
+                               "--card-tags", "#猫窝推荐,宠物", "--album", "宠物")
+            self.assertIn("[PENDING]", log)
+            self.assertIn("尚未写入 Notion", log)
+            self.assertNotIn("[FAIL]", log)
+            self.assertNotIn("验证码", log)
+            self.assertNotIn("secret", log)
+            factory.assert_not_called()
+            pending = cli.read_pending_cover_note()["data"]
+            self.assertEqual(pending["album"], "宠物")
+            self.assertEqual(pending["tags"], "猫窝推荐,宠物,猫咪小窝")
+            cli.clear_pending_cover_note("https://www.xiaohongshu.com/explore/" + "b" * 24)
+            self.assertEqual(cli.read_pending_cover_note()["data"], pending)
+            saved = self.run_cli("--save-pending-cover", "--cover-file", str(self.image))
+            fetch.assert_called_once_with(self.url)
+            saver.persist_cover_file_for_page.assert_called_once_with("page", str(self.image))
+        self.assertNotIn("secret", saved)
+        self.assertIn("已保存到 Notion", saved)
+        props = session.posts[0]["json"]["properties"]
+        self.assertEqual(props["标题"]["title"][0]["text"]["content"], "猫窝")
+        self.assertEqual(props["简介"]["rich_text"][0]["text"]["content"], summary)
+        self.assertEqual(props["小红书链接"]["url"], self.url)
+        self.assertEqual(props["野生标签"]["rich_text"][0]["text"]["content"], "猫窝推荐, 宠物, 猫咪小窝")
+        self.assertEqual([t["name"] for t in props["彩色标签"]["multi_select"]], ["猫窝推荐", "宠物", "猫咪小窝"])
+        self.assertEqual(props["库B：专辑标签库"]["relation"], [{"id": "album"}])
+        self.assertIsNone(cli.read_pending_cover_note())
+
+    def test_page_wins_per_field_and_manual_title_overrides_page(self):
+        page = dict(success=True, title="完整标题", author="作者", tags=["完整话题"], cover_url="https://img/page")
+        with (patch.object(XiaohongshuExtractor, "extract_from_url", return_value=page),
+              patch.object(cli, "finalize_and_save", return_value=0) as save):
+            args = ["--url", self.url, "--card-title", "截断…", "--card-summary", "简介",
+                    "--card-tags", "预览", "--card-cover", "https://img/preview"]
+            self.run_cli(*args)
+            data = save.call_args.args[0]
+            self.assertEqual(data["title"], "完整标题")
+            self.assertEqual(data["summary"], "简介")
+            self.assertEqual(data["author"], "作者")
+            self.assertEqual(data["tags"], "完整话题")
+            self.assertEqual(data["cover"], "https://img/page")
+            self.run_cli(*args, "--title", "自定义")
+            self.assertEqual(save.call_args.args[0]["title"], "自定义")
+
+    def test_card_with_cover_and_hashtags_on_parse_exception(self):
+        with (patch.object(XiaohongshuExtractor, "extract_from_url", side_effect=ValueError()),
+              patch.object(cli, "finalize_and_save", return_value=0) as save):
+            self.run_cli("--url", self.url, "--card-title", "猫窝", "--card-summary", "#猫窝推荐 #猫咪小窝",
+                         "--card-cover", "https://img/card")
+            data = save.call_args.args[0]
+            self.assertEqual(data["tags"], "猫窝推荐,猫咪小窝")
+            self.assertEqual(data["cover"], "https://img/card")
+            self.assertIsNone(cli.read_pending_cover_note())
+
+    def test_old_placeholder_cannot_be_saved_and_invalid_file_still_fails(self):
+        data = {"url": self.url, "title": "小红书笔记提取失败", "summary": "无法提取内容"}
+        cli.PENDING_COVER_FILE.write_text(json.dumps({"version": 1, "data": data}), encoding="utf-8")
+        with patch.object(cli, "NotionSaver") as factory:
+            self.run_cli("--save-pending-cover", "--cover-file", str(self.image))
+            self.assertFalse(cli.read_pending_cover_note()["data"]["title"])
+            self.run_cli("--save-pending-cover", "--title", "猫窝", "--cover-file", "missing.jpg", code=1)
+            factory.assert_not_called()
+        with patch.object(cli, "finalize_and_save", return_value=0) as save:
+            self.run_cli("--save-pending-cover", "--card-title", "猫窝", "--card-summary", "简介")
+            self.assertEqual(save.call_args.args[0]["title"], "猫窝")
+            self.assertEqual(save.call_args.args[0]["cover_file"], str(self.image))
 
 
 class NotionSaverCoverTests(unittest.TestCase):

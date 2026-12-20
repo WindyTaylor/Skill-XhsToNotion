@@ -207,7 +207,7 @@ The console can search title, summary, author, and tags, filter by status and al
 
 When the skill receives a Xiaohongshu QQ card, pass the full `jump_url` to the CLI. Do not strip query parameters such as `xsec_token`, `xsec_source`, `share_id`, `share_channel`, or `xhsshare`.
 
-QQ card preview fields such as `title`, `desc`, and `tag` may be truncated. Use them only as fallback values when page extraction fails.
+Pass `--card-title`, `--card-summary`, `--card-tags` and, if available, `--card-cover` on the first call. They fill gaps in the extracted fields. `[PENDING]` with exit code 0 means the note is staged locally. Resume the latest note with `--save-pending-cover --cover-file "<local image path>"`.
 
 ## More Documentation
 
