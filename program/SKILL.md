@@ -221,6 +221,7 @@ python program/configure.py --api-key "ntn_xxx" --db-url "https://www.notion.so/
 
 ## 维护提示
 
+- 仅在用户要求维护或更新 Skill 时执行 Git 操作。维护者的 OpenClaw 服务器使用 `develop`，普通用户的稳定版使用 `main`。更新前核对实际加载的 Skill 和 CLI 路径，按仓库的 [分支选择与更新](../doc/AI_INIT.md#分支选择与更新) 保留本地配置并验证版本。日常收藏无需切换分支。
 - 页面提取逻辑集中在 `local_extractor.py`。
 - Notion 保存、查重、显式专辑写入、可选 CLI 自动分类、追加标签、更新专辑和专辑描述维护集中在 `xiaohongshu_to_notion_cli.py`。
 - 封面缓存与 Notion File Upload 集中在 `cover_assets.py`；CLI 和管理台共用该模块，运行时数据默认在 `program/data/`，不要提交。

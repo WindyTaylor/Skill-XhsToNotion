@@ -4,6 +4,17 @@
 
 当前主路线是 `program` 目录下的 Python CLI 与 Codex/OpenClaw skill。
 
+## 分支与发布
+
+| 分支 | 用途 | 适用场景 |
+| --- | --- | --- |
+| [`main`](https://github.com/WindyTaylor/Skill-XhsToNotion/tree/main) | 稳定版，面向公开发布 | 普通用户安装和升级 |
+| [`develop`](https://github.com/WindyTaylor/Skill-XhsToNotion/tree/develop) | 日常维护和验证 | 新功能、修复、AI 协作及维护者的 OpenClaw 服务器 |
+
+日常改动以 `develop` 为基线。自动化测试通过后，在维护者的 OpenClaw 服务器上验证同一版本。确认运行稳定并决定发布后，再将 `develop` 合入 `main`。日常推送不触发发布。
+
+AI 开始维护前先读 [AGENTS.md](AGENTS.md)。更新服务器时按 [分支选择与更新步骤](doc/AI_INIT.md#分支选择与更新) 操作，核对实际加载的 Skill 目录和提交版本。
+
 ## 功能特性
 
 - 从小红书链接自动提取标题、正文简介、作者、话题标签、封面图和最终跳转链接。
@@ -37,6 +48,7 @@
 │   ├── web/                          # 嵌入式收藏管理台前端
 │   └── README.md                     # program 目录详细说明
 ├── doc/                              # AI 初始化、Notion 配置和当前功能交接文档
+├── AGENTS.md                         # AI 维护入口和分支规则
 └── agent.md                          # 项目协作说明
 ```
 
@@ -63,8 +75,8 @@ python -m pip install -r requirements-dev.txt
 ## Quick Start
 
 ```powershell
-git clone <repo-url>
-cd 20260705-xhs-to-notion
+git clone --branch main <repo-url> Skill-XhsToNotion
+cd Skill-XhsToNotion
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt

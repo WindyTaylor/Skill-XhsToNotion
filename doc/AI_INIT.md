@@ -6,6 +6,18 @@
 
 为当前用户自己的 Notion 工作区 clone 并初始化这个 skill。不要使用或索要作者的私有 Notion ID、本地配置、运行状态、截图或部署日志。
 
+## 分支选择与更新
+
+普通用户安装或升级稳定版时使用 `main`。项目日常开发、修复和维护者的 OpenClaw 服务器验证使用 `develop`。发布流程见 [分支与发布](../README.md#分支与发布)。
+
+首次搭建维护者的验证环境时运行 `git clone --branch develop <repo-url>`。已有部署按以下步骤更新。
+
+1. 从 OpenClaw 实际加载的 `SKILL.md` 和 CLI 路径定位仓库。用 `git rev-parse --show-toplevel`、`git remote get-url origin`、`git status -sb`、`git branch -vv` 核对目录、远端、分支和本地改动。记录更新前的 `git rev-parse --short HEAD`，避免在回复中暴露带凭据的地址。
+2. 保留 `program/config.json`、专辑映射、`program/pending_cover_note.json` 和 `program/data/`。如有冲突、分支分叉或当前目录只是手动复制的 Skill，在独立目录验证，避免覆盖本地修改。
+3. 在确认可安全切换的维护者验证仓库中运行 `git fetch origin`。已有本地分支时运行 `git switch develop`，首次切换时运行 `git switch --track origin/develop`。确认当前分支为 `develop` 后运行 `git pull --ff-only origin develop`，再核对 `HEAD` 与 `origin/develop` 是否一致。
+4. 在仓库根目录使用 Skill 的 Python 环境运行 `python -m unittest discover -s tests -p "test_xiaohongshu_cli_cover.py"`。已安装开发依赖时运行 `python -m pytest -q tests`。再用授权的样例链接只读验证网页提取，用模拟数据验证卡片兜底和补图。未经用户授权不写入真实 Notion 数据库。
+5. 重新读取实际生效的 `program/SKILL.md`，报告分支、更新前后的提交、CLI 路径、测试结果和未验证项。仅在服务器验证通过且维护者决定发布后，将对应版本合入 `main`。
+
 ## 需要向用户确认的信息
 
 1. Notion integration token。
